@@ -1,0 +1,19 @@
+project:
+  type: website
+  output-dir: _site
+  render:
+    - index.qmd
+  resources:
+    - js/**
+    - data/processed/**
+
+website:
+  title: "Statistik om Halland"
+  navbar: false
+
+format:
+  html:
+    page-layout: custom
+    theme: style.scss
+    toc: false
+    minimal: true

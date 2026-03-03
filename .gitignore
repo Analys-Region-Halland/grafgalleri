@@ -1,0 +1,24 @@
+# Quarto byggfiler
+_site/
+index_files/
+_publish.yml
+.quarto/
+
+# R mellanformat och sessionsfiler
+data/rds/
+.Rproj.user/
+.Rhistory
+.RData
+.Rdata
+.httr-oauth
+*.Rproj.user
+
+# Backup-filer
+*.bak
+
+# Claude Code lokala inställningar
+.claude/
+
+# OS-filer
+.DS_Store
+Thumbs.db
