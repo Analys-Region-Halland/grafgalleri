@@ -1,0 +1,2623 @@
+// ==========================================================================
+// DEMOGRAFI — Kapitelmodul
+// ==========================================================================
+// Exporterar buildDemografi(kod, ctx) → array av kapitelobjekt.
+// Renderare och narrativ samlade i samma fil.
+//
+// NYCKELPRINCIP: SCB-kod (`kod`) är primärnyckel för all datafiltrering.
+// Regionnamn (`k`) används enbart för display och chart-highlight.
+// ==========================================================================
+
+import * as d3 from "https://cdn.jsdelivr.net/npm/d3@7/+esm";
+
+// ============ HJÄLPFUNKTIONER ============
+
+function ordinalSv(n) {
+  if (n === 1) return "1:a";
+  if (n === 2) return "2:a";
+  return n + ":e";
+}
+
+function fmtChange(n) {
+  return (n >= 0 ? "+" : "\u2212") + Math.abs(n) + "\u00a0%";
+}
+
+const fmt = n => n.toLocaleString("sv-SE");
+
+// Slå upp regionnamn från kod
+function namnFrånKod(kod, ctx) {
+  return ctx.regMeta?.find(r => r.kod === kod)?.region || kod;
+}
+
+// Härledd föräldra-län-kod (två första siffrorna i en kommunkod)
+function länKod(kod) {
+  return kod.length === 4 ? kod.substring(0, 2) : null;
+}
+
+// SKR:s kommungrupper (2023) för Hallands kommuner
+const SKR_GRUPP = {
+  "Kungsbacka": { kod: "A2", grupp: "Pendlingskommun nära storstad" },
+  "Varberg":    { kod: "C6", grupp: "Mindre stad/tätort" },
+  "Halmstad":   { kod: "B3", grupp: "Större stad" },
+  "Falkenberg": { kod: "C6", grupp: "Mindre stad/tätort" },
+  "Laholm":     { kod: "B4", grupp: "Pendlingskommun nära större stad" },
+  "Hylte":      { kod: "B5", grupp: "Lågpendlingskommun nära större stad" }
+};
+
+// Naturliga beskrivningar av respektive kommungrupp
+function skrKontext(kod) {
+  const desc = {
+    "A1": "en av Sveriges tre storstäder",
+    "A2": "en pendlingskommun i en storstadsregions omland, där en stor del av invånarna arbetar i storstaden",
+    "B3": "en av landets större städer, med minst 40\u00a0000 invånare i centralorten och en bred egen arbetsmarknad",
+    "B4": "en pendlingskommun nära en större stad, där många av invånarna arbetar i den närliggande staden",
+    "B5": "en kommun med förhållandevis fristående arbetsmarknad, belägen i en större stads omland men med lägre pendlingsgrad",
+    "C6": "en mindre stad med centralortsfunktion och en lokal arbetsmarknad",
+    "C7": "en pendlingskommun nära en mindre tätort",
+    "C8": "en landsbygdskommun med gles bebyggelse och en begränsad lokal arbetsmarknad",
+    "C9": "en landsbygdskommun där besöksnäringen spelar en framträdande roll"
+  };
+  return desc[kod] || "";
+}
+
+// ============ RENDERARE ============
+
+function renderPopBeeswarm(el_, kod, ctx) {
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+  if (!ctx.befKontext) return;
+
+  const k = namnFrånKod(kod, ctx);
+  const meMeta = ctx.regMeta?.find(r => r.kod === kod);
+  const isLan = meMeta && meMeta.typ === "lan";
+
+  const peers = isLan
+    ? ctx.befKontext.filter(d => d.typ === "lan")
+    : ctx.befKontext.filter(d => d.typ === "kommun");
+
+  // Medianbefolkning bland peers (referenslinje)
+  const peerBef = peers.map(d => d.bef).sort((a, b) => a - b);
+  const mid = Math.floor(peerBef.length / 2);
+  const medianBef = peerBef.length % 2 === 0
+    ? Math.round((peerBef[mid - 1] + peerBef[mid]) / 2)
+    : peerBef[mid];
+
+  const vlineLabel = isLan ? "Medianlänet" : "Mediankommunen";
+
+  // Senaste tillgängliga år
+  const maxAr = ctx.befData
+    ? Math.max(...ctx.befData.filter(d => d.kod === kod).map(d => d.ar))
+    : 2025;
+
+  // Anpassa radie efter antal peers
+  const beeRadius = peers.length > 100 ? 5 : peers.length > 30 ? 6 : 7;
+
+  import("../beeswarm.js").then(({ beeswarm }) => {
+    const node = beeswarm(peers, {
+      value: "bef",
+      label: "region",
+      group: "typ",
+      highlight: [k],
+      logScale: true,
+      radius: beeRadius,
+      vline: { value: medianBef, label: vlineLabel, dashed: true },
+      title: isLan
+        ? `Folkmängd i Sveriges ${peers.length} län`
+        : `Folkmängd i Sveriges ${peers.length} kommuner`,
+      subtitle: `Antal invånare ${maxAr}`,
+      caption: "Källa: SCB",
+      interactive: false,
+      animate: true
+    });
+    el.node().appendChild(node);
+  });
+}
+
+function renderPopChange(el_, kod, ctx) {
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+  if (!ctx.befData) return;
+
+  const k = namnFrånKod(kod, ctx);
+  const raw = ctx.befData.filter(d => d.kod === kod && d.ar >= 1999).sort((a, b) => a.ar - b.ar);
+
+  // Beräkna årlig förändring (första datapunkt 1999 → första förändring = 2000)
+  const changeData = [];
+  for (let i = 1; i < raw.length; i++) {
+    changeData.push({
+      år: raw[i].ar,
+      förändring: raw[i].befolkning - raw[i - 1].befolkning
+    });
+  }
+  if (changeData.length === 0) return;
+
+  // Dimensioner (~16:9)
+  const autoWidth = 700;
+  const height = 420;
+  const margin = { top: 12, right: 24, bottom: 32, left: 56 };
+  const innerW = autoWidth - margin.left - margin.right;
+  const innerH = height - margin.top - margin.bottom;
+
+  // Container
+  const container = d3.create("div")
+    .attr("class", "graf-container")
+    .style("position", "relative");
+
+  const header = container.append("div").attr("class", "graf-header");
+  header.append("div").attr("class", "graf-title").text("Befolkningsförändring per år");
+  header.append("div").attr("class", "graf-subtitle").text(`Årlig förändring i antal invånare, ${k}, ${changeData[0].år}\u2013${changeData[changeData.length - 1].år}`);
+
+  const svgContainer = container.append("div").attr("class", "graf-svg-container");
+  const svg = svgContainer.append("svg")
+    .attr("viewBox", `0 0 ${autoWidth} ${height}`)
+    .attr("preserveAspectRatio", "xMidYMid meet")
+    .attr("class", "graf-svg");
+
+  const g = svg.append("g").attr("transform", `translate(${margin.left},${margin.top})`);
+
+  // Skalor
+  const xScale = d3.scaleLinear()
+    .domain(d3.extent(changeData, d => d.år))
+    .range([0, innerW]);
+
+  // Dynamisk y-skala — noll-linjen hamnar där datan kräver
+  const dataMin = d3.min(changeData, d => d.förändring);
+  const dataMax = d3.max(changeData, d => d.förändring);
+  const range = dataMax - dataMin || 1;
+  const yLo = Math.min(0, dataMin) - range * 0.1;
+  const yHi = Math.max(0, dataMax) + range * 0.1;
+  const yScale = d3.scaleLinear()
+    .domain([yLo, yHi])
+    .range([innerH, 0]);
+
+  // Grid-linjer (horisontella)
+  const yTicks = yScale.ticks(6);
+  g.append("g").attr("class", "grid-lines")
+    .selectAll("line")
+    .data(yTicks.filter(t => t !== 0))
+    .join("line")
+    .attr("x1", 0).attr("x2", innerW)
+    .attr("y1", d => yScale(d)).attr("y2", d => yScale(d))
+    .attr("stroke", "#ebebeb").attr("stroke-width", 0.75)
+    .attr("stroke-dasharray", "4,4");
+
+  // Noll-linje
+  g.append("line")
+    .attr("x1", 0).attr("x2", innerW)
+    .attr("y1", yScale(0)).attr("y2", yScale(0))
+    .attr("stroke", "#888").attr("stroke-width", 1.2);
+
+  // ClipPaths vid noll-linjen — area och linje delar exakt samma kurvform
+  const clipId = "pc-" + Math.random().toString(36).slice(2, 8);
+  const defs = svg.append("defs");
+
+  defs.append("clipPath").attr("id", `${clipId}-pos`)
+    .append("rect")
+    .attr("x", -1).attr("y", 0)
+    .attr("width", innerW + 2).attr("height", yScale(0));
+
+  defs.append("clipPath").attr("id", `${clipId}-neg`)
+    .append("rect")
+    .attr("x", -1).attr("y", yScale(0))
+    .attr("width", innerW + 2).attr("height", innerH - yScale(0));
+
+  // Gemensam area-generator (full kurva, klipps av clipPath)
+  const areaFull = d3.area()
+    .x(d => xScale(d.år))
+    .y0(yScale(0))
+    .y1(d => yScale(d.förändring))
+    .curve(d3.curveMonotoneX);
+
+  // Positiv area (grön) — klippt ovanför noll
+  g.append("path")
+    .datum(changeData)
+    .attr("class", "area-pos")
+    .attr("d", areaFull)
+    .attr("clip-path", `url(#${clipId}-pos)`)
+    .attr("fill", "#00664D")
+    .attr("fill-opacity", 0.2);
+
+  // Negativ area (röd) — klippt under noll
+  g.append("path")
+    .datum(changeData)
+    .attr("class", "area-neg")
+    .attr("d", areaFull)
+    .attr("clip-path", `url(#${clipId}-neg)`)
+    .attr("fill", "#A51300")
+    .attr("fill-opacity", 0.2);
+
+  // Gemensam linje-generator
+  const line = d3.line()
+    .x(d => xScale(d.år))
+    .y(d => yScale(d.förändring))
+    .curve(d3.curveMonotoneX);
+
+  // Grön linje (positiv del)
+  g.append("path")
+    .datum(changeData)
+    .attr("class", "change-line change-line-pos")
+    .attr("d", line)
+    .attr("clip-path", `url(#${clipId}-pos)`)
+    .attr("fill", "none")
+    .attr("stroke", "#00664D")
+    .attr("stroke-width", 2.5);
+
+  // Röd linje (negativ del)
+  const linePath = g.append("path")
+    .datum(changeData)
+    .attr("class", "change-line change-line-neg")
+    .attr("d", line)
+    .attr("clip-path", `url(#${clipId}-neg)`)
+    .attr("fill", "none")
+    .attr("stroke", "#A51300")
+    .attr("stroke-width", 2.5);
+
+  // X-axel
+  const xAxisG = g.append("g")
+    .attr("transform", `translate(0,${innerH})`)
+    .call(d3.axisBottom(xScale)
+      .ticks(8)
+      .tickFormat(d3.format("d")))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666")
+      .attr("font-size", "12px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  // Y-axel
+  g.append("g")
+    .call(d3.axisLeft(yScale)
+      .ticks(6)
+      .tickFormat(d => {
+        if (d === 0) return "0";
+        return (d > 0 ? "+" : "\u2212") + fmt(Math.abs(d));
+      }))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666")
+      .attr("font-size", "11px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  // Animering: båda linjerna ritar sig + areor fadas in
+  g.selectAll(".change-line").each(function() {
+    const path = d3.select(this);
+    const len = this.getTotalLength();
+    path
+      .attr("stroke-dasharray", `${len} ${len}`)
+      .attr("stroke-dashoffset", len)
+      .transition()
+      .duration(1500)
+      .ease(d3.easeCubicInOut)
+      .attr("stroke-dashoffset", 0);
+  });
+
+  g.selectAll(".area-pos, .area-neg")
+    .attr("fill-opacity", 0)
+    .transition()
+    .delay(400)
+    .duration(1000)
+    .ease(d3.easeCubicOut)
+    .attr("fill-opacity", 0.2);
+
+  // Caption
+  container.append("div").attr("class", "graf-caption").text("Källa: SCB");
+
+  // Hover-interaktion
+  const hoverLine = g.append("line")
+    .attr("y1", 0).attr("y2", innerH)
+    .attr("stroke", "#bbb").attr("stroke-width", 1)
+    .attr("stroke-dasharray", "4,3")
+    .style("opacity", 0).style("pointer-events", "none");
+
+  const hoverDot = g.append("circle")
+    .attr("r", 5).attr("fill", "#00664D")
+    .attr("stroke", "#fff").attr("stroke-width", 2)
+    .style("opacity", 0).style("pointer-events", "none");
+
+  const valueDisplay = container.append("div")
+    .attr("class", "graf-value-display")
+    .style("min-height", "20px")
+    .html("<span style='opacity:0.35'>Peka för värden</span>");
+
+  // Bisect för hover
+  const bisect = d3.bisector(d => d.år).left;
+
+  svg.append("rect")
+    .attr("x", margin.left).attr("y", margin.top)
+    .attr("width", innerW).attr("height", innerH)
+    .attr("fill", "transparent")
+    .on("mousemove", function(event) {
+      const [mx] = d3.pointer(event);
+      const x0 = xScale.invert(mx - margin.left);
+      const i = bisect(changeData, x0, 1);
+      const d0 = changeData[i - 1];
+      const d1 = changeData[i];
+      if (!d0) return;
+      const d = (!d1 || x0 - d0.år < d1.år - x0) ? d0 : d1;
+
+      const cx = xScale(d.år);
+      const cy = yScale(d.förändring);
+      const col = d.förändring >= 0 ? "#00664D" : "#A51300";
+
+      hoverLine.attr("x1", cx + margin.left - margin.left).attr("x2", cx).style("opacity", 1);
+      hoverDot.attr("cx", cx).attr("cy", cy).attr("fill", col).style("opacity", 1);
+
+      const sign = d.förändring >= 0 ? "+" : "\u2212";
+      const sep = `<span style="opacity:0.2;margin:0 6px">│</span>`;
+      valueDisplay.html(`<b>${d.år}</b>${sep}<span style="color:${col};font-weight:600">${sign}${fmt(Math.abs(d.förändring))}</span>${sep}<span style="opacity:0.5">invånare</span>`);
+    })
+    .on("mouseleave", () => {
+      hoverLine.style("opacity", 0);
+      hoverDot.style("opacity", 0);
+      valueDisplay.html("<span style='opacity:0.35'>Peka för värden</span>");
+    });
+
+  el.node().appendChild(container.node());
+}
+
+function renderPopIndex(el_, kod, ctx) {
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+  if (!ctx.befData) return;
+
+  const k = namnFrånKod(kod, ctx);
+  const meMeta = ctx.regMeta?.find(r => r.kod === kod);
+  const isLan = meMeta && meMeta.typ === "lan";
+
+  // --- Bestäm peer-koder (bakgrundslinjer) ---
+  let peerKods;
+  if (isLan) {
+    peerKods = ctx.regMeta.filter(r => r.typ === "lan").map(r => r.kod);
+  } else {
+    const parentLan = meMeta ? meMeta.lan : "Halland";
+    peerKods = ctx.regMeta
+      .filter(r => r.typ === "kommun" && r.lan === parentLan)
+      .map(r => r.kod);
+  }
+
+  // Highlight-koder: vald region, föräldralän (om kommun), Riket
+  const parentLanKod = isLan
+    ? null
+    : ctx.regMeta.find(r => r.typ === "lan" && r.region === meMeta?.lan)?.kod;
+  const highlightKods = [kod];
+  if (parentLanKod) highlightKods.push(parentLanKod);
+  highlightKods.push("00");
+
+  const allKods = new Set([...peerKods, ...highlightKods]);
+
+  // --- Beräkna index (1999 = 100) per kod ---
+  const raw = ctx.befData.filter(d => allKods.has(d.kod) && d.ar >= 1999);
+  const grouped = d3.group(raw, d => d.kod);
+  const indexSerier = new Map();
+  for (const [kodVal, rows] of grouped) {
+    const sorted = [...rows].sort((a, b) => a.ar - b.ar);
+    const base = sorted[0].befolkning; // 1999 = basår
+    if (base === 0) continue;
+    indexSerier.set(kodVal, sorted.map(d => ({
+      år: d.ar,
+      värde: Math.round(d.befolkning / base * 1000) / 10
+    })));
+  }
+
+  // --- Genomsnittskommunen: medel av alla kommuners index per år ---
+  const kommunKods = new Set(
+    ctx.regMeta.filter(r => r.typ === "kommun").map(r => r.kod)
+  );
+  const indexPerÅr = new Map();
+  const kommunGrp = d3.group(
+    ctx.befData.filter(d => kommunKods.has(d.kod) && d.ar >= 1999),
+    d => d.kod
+  );
+  for (const [, rows] of kommunGrp) {
+    const sorted = [...rows].sort((a, b) => a.ar - b.ar);
+    const base = sorted[0].befolkning;
+    if (base === 0) continue;
+    for (const d of sorted) {
+      if (!indexPerÅr.has(d.ar)) indexPerÅr.set(d.ar, []);
+      indexPerÅr.get(d.ar).push(d.befolkning / base * 100);
+    }
+  }
+  const avgKommun = [...indexPerÅr.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([år, vals]) => ({ år, värde: Math.round(d3.mean(vals) * 10) / 10 }));
+
+  // --- Årlig %-förändring för vald region ---
+  const meSeries = ctx.befData
+    .filter(d => d.kod === kod && d.ar >= 1999)
+    .sort((a, b) => a.ar - b.ar);
+  const changeData = [];
+  for (let i = 1; i < meSeries.length; i++) {
+    const prev = meSeries[i - 1].befolkning;
+    if (prev === 0) continue;
+    changeData.push({
+      år: meSeries[i].ar,
+      pct: Math.round(((meSeries[i].befolkning - prev) / prev) * 1000) / 10
+    });
+  }
+
+  // --- Rankings per år (alla peers → årlig %-förändring → rank) ---
+  const peerPool = isLan
+    ? ctx.regMeta.filter(r => r.typ === "lan")
+    : ctx.regMeta.filter(r => r.typ === "kommun");
+  const peerChangeByYear = new Map();
+  for (const peer of peerPool) {
+    const pRows = ctx.befData
+      .filter(d => d.kod === peer.kod && d.ar >= 1999)
+      .sort((a, b) => a.ar - b.ar);
+    for (let i = 1; i < pRows.length; i++) {
+      const prev = pRows[i - 1].befolkning;
+      if (prev === 0) continue;
+      const år = pRows[i].ar;
+      const pct = (pRows[i].befolkning - prev) / prev * 100;
+      if (!peerChangeByYear.has(år)) peerChangeByYear.set(år, []);
+      peerChangeByYear.get(år).push({ kod: peer.kod, pct });
+    }
+  }
+  const rankings = new Map();
+  for (const [år, entries] of peerChangeByYear) {
+    entries.sort((a, b) => b.pct - a.pct);
+    const rm = new Map();
+    for (let i = 0; i < entries.length; i++)
+      rm.set(entries[i].kod, { rank: i + 1, total: entries.length });
+    rankings.set(år, rm);
+  }
+
+  // --- Period-ranking: kumulativ tillväxt 1999 → år ---
+  const periodGrowthByYear = new Map();
+  for (const peer of peerPool) {
+    const pRows = ctx.befData
+      .filter(d => d.kod === peer.kod && d.ar >= 1999)
+      .sort((a, b) => a.ar - b.ar);
+    if (pRows.length === 0) continue;
+    const base = pRows[0].befolkning;
+    if (base === 0) continue;
+    for (const d of pRows) {
+      if (!periodGrowthByYear.has(d.ar)) periodGrowthByYear.set(d.ar, []);
+      periodGrowthByYear.get(d.ar).push({
+        kod: peer.kod,
+        growth: (d.befolkning - base) / base * 100
+      });
+    }
+  }
+  const periodRankings = new Map();
+  for (const [år, entries] of periodGrowthByYear) {
+    entries.sort((a, b) => b.growth - a.growth);
+    const rm = new Map();
+    for (let i = 0; i < entries.length; i++)
+      rm.set(entries[i].kod, { rank: i + 1, total: entries.length });
+    periodRankings.set(år, rm);
+  }
+
+  // --- Dimensioner (~16:9 totalt) ---
+  const autoWidth = 700;
+  const mainH = 340;
+  const sideH = 80;
+  const gap = 20;
+  const margin = { top: 16, right: 95, bottom: 32, left: 52 };
+  const innerW = autoWidth - margin.left - margin.right;
+  const mainInnerH = mainH - margin.top;
+  const totalH = margin.top + mainInnerH + gap + sideH + margin.bottom;
+
+  // --- Container ---
+  const container = d3.create("div")
+    .attr("class", "graf-container")
+    .style("position", "relative");
+
+  const header = container.append("div").attr("class", "graf-header");
+  header.append("div").attr("class", "graf-title")
+    .text("Befolkningstillväxt i jämförelse");
+  header.append("div").attr("class", "graf-subtitle")
+    .text(`Index (1999 = 100), ${isLan ? "alla län" : `kommuner i ${meMeta?.lan || "länet"}`}`);
+
+  const valueDisplay = container.append("div")
+    .attr("class", "graf-value-display")
+    .style("min-height", "20px")
+    .html("<span style='opacity:0.35'>Peka för värden</span>");
+
+  const svgContainer = container.append("div").attr("class", "graf-svg-container");
+  const svg = svgContainer.append("svg")
+    .attr("viewBox", `0 0 ${autoWidth} ${totalH}`)
+    .attr("preserveAspectRatio", "xMidYMid meet")
+    .attr("class", "graf-svg");
+
+  // --- Gemensam x-skala ---
+  const years = meSeries.map(d => d.ar);
+  const xScale = d3.scaleLinear()
+    .domain(d3.extent(years))
+    .range([0, innerW]);
+
+  // ===== HUVUDGRAF =====
+  const gMain = svg.append("g")
+    .attr("transform", `translate(${margin.left},${margin.top})`);
+
+  // Y-skala: samla alla index-värden
+  let allIdx = [];
+  for (const s of indexSerier.values()) allIdx.push(...s.map(d => d.värde));
+  allIdx.push(...avgKommun.map(d => d.värde));
+  const yMin = Math.min(d3.min(allIdx) ?? 100, 100) - 5;
+  const yMax = (d3.max(allIdx) ?? 100) + 5;
+  const yScale = d3.scaleLinear()
+    .domain([yMin, yMax])
+    .range([mainInnerH, 0]);
+
+  // Grid-linjer
+  gMain.append("g").attr("class", "grid-lines")
+    .selectAll("line")
+    .data(yScale.ticks(6))
+    .join("line")
+    .attr("x1", 0).attr("x2", innerW)
+    .attr("y1", d => yScale(d)).attr("y2", d => yScale(d))
+    .attr("stroke", "#ebebeb").attr("stroke-width", 0.75)
+    .attr("stroke-dasharray", "4,4");
+
+  // Hline vid 100 (basår)
+  gMain.append("line")
+    .attr("x1", 0).attr("x2", innerW)
+    .attr("y1", yScale(100)).attr("y2", yScale(100))
+    .attr("stroke", "#ccc").attr("stroke-width", 1)
+    .attr("stroke-dasharray", "6,4").attr("opacity", 0.5);
+
+  const lineFn = d3.line()
+    .x(d => xScale(d.år))
+    .y(d => yScale(d.värde))
+    .curve(d3.curveMonotoneX);
+
+  // Lager 1: Bakgrundslinjer (peers, exkl. highlight)
+  for (const pKod of peerKods) {
+    if (highlightKods.includes(pKod)) continue;
+    const serie = indexSerier.get(pKod);
+    if (!serie) continue;
+    gMain.append("path")
+      .datum(serie).attr("d", lineFn)
+      .attr("fill", "none")
+      .attr("stroke", "#aaa").attr("stroke-width", 1.2).attr("opacity", 0.2);
+  }
+
+  // Lager 2: Genomsnittskommunen (streckad)
+  if (avgKommun.length > 0) {
+    gMain.append("path")
+      .datum(avgKommun)
+      .attr("class", "hl-line avg-line").attr("d", lineFn)
+      .attr("fill", "none")
+      .attr("stroke", "#888").attr("stroke-width", 1.8)
+      .attr("opacity", 0.65).attr("stroke-dasharray", "6,4");
+  }
+
+  // Lager 3: Riket
+  const riketSerie = indexSerier.get("00");
+  if (riketSerie) {
+    gMain.append("path")
+      .datum(riketSerie)
+      .attr("class", "hl-line").attr("d", lineFn)
+      .attr("fill", "none")
+      .attr("stroke", "#7a8b99").attr("stroke-width", 1.8).attr("opacity", 0.8);
+  }
+
+  // Lager 4: Föräldralän
+  const lanSerie = parentLanKod ? indexSerier.get(parentLanKod) : null;
+  if (lanSerie) {
+    gMain.append("path")
+      .datum(lanSerie)
+      .attr("class", "hl-line").attr("d", lineFn)
+      .attr("fill", "none")
+      .attr("stroke", "#004990").attr("stroke-width", 2).attr("opacity", 0.85);
+  }
+
+  // Lager 5: Vald region
+  const meSerie = indexSerier.get(kod);
+  if (meSerie) {
+    gMain.append("path")
+      .datum(meSerie)
+      .attr("class", "hl-line").attr("d", lineFn)
+      .attr("fill", "none")
+      .attr("stroke", "#00664D").attr("stroke-width", 2.5).attr("opacity", 1);
+  }
+
+  // Ändpunkts-prickar + direktetiketter till höger (lager 2–5)
+  const lastPt = s => s?.[s.length - 1];
+  const endDots = [];
+  if (avgKommun.length) endDots.push({ pt: lastPt(avgKommun), color: "#888", r: 3 });
+  if (riketSerie) endDots.push({ pt: lastPt(riketSerie), color: "#7a8b99", r: 3.5 });
+  if (lanSerie) endDots.push({ pt: lastPt(lanSerie), color: "#004990", r: 3.5 });
+  if (meSerie) endDots.push({ pt: lastPt(meSerie), color: "#00664D", r: 4.5 });
+
+  for (const dot of endDots) {
+    gMain.append("circle")
+      .attr("cx", xScale(dot.pt.år)).attr("cy", yScale(dot.pt.värde))
+      .attr("r", dot.r)
+      .attr("fill", dot.color)
+      .attr("stroke", "#fff").attr("stroke-width", 1.5)
+      .attr("opacity", 0)
+      .transition().delay(1400).duration(300).attr("opacity", 1);
+  }
+
+  const labelDefs = [];
+  if (avgKommun.length) {
+    const lp = lastPt(avgKommun);
+    labelDefs.push({ y: yScale(lp.värde), text: "Genomsnitt", color: "#888", italic: true });
+  }
+  if (riketSerie) {
+    const lp = lastPt(riketSerie);
+    labelDefs.push({ y: yScale(lp.värde), text: "Riket", color: "#7a8b99" });
+  }
+  if (lanSerie) {
+    const lp = lastPt(lanSerie);
+    labelDefs.push({ y: yScale(lp.värde), text: meMeta?.lan || "Län", color: "#004990" });
+  }
+  if (meSerie) {
+    const lp = lastPt(meSerie);
+    labelDefs.push({ y: yScale(lp.värde), text: k, color: "#00664D", bold: true });
+  }
+
+  // Enkel kollisionshantering (minst 14px mellanrum)
+  labelDefs.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < labelDefs.length; i++) {
+    if (labelDefs[i].y - labelDefs[i - 1].y < 14)
+      labelDefs[i].y = labelDefs[i - 1].y + 14;
+  }
+  const labelsG = gMain.append("g");
+  for (const lb of labelDefs) {
+    labelsG.append("text")
+      .attr("x", innerW + 8).attr("y", lb.y).attr("dy", "0.35em")
+      .attr("fill", lb.color)
+      .attr("font-size", "11px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif")
+      .attr("font-weight", lb.bold ? 600 : 400)
+      .attr("font-style", lb.italic ? "italic" : "normal")
+      .text(lb.text)
+      .attr("opacity", 0)
+      .transition().delay(1200).duration(300).attr("opacity", 1);
+  }
+
+  // Y-axel (huvudgraf)
+  gMain.append("g")
+    .call(d3.axisLeft(yScale).ticks(6).tickFormat(d => d.toLocaleString("sv-SE")))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666").attr("font-size", "11px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  // ===== SIDOGRAF (årlig %-förändring) =====
+  const sideTop = margin.top + mainInnerH + gap;
+  const gSide = svg.append("g")
+    .attr("transform", `translate(${margin.left},${sideTop})`);
+
+  // Etikett med kommunnamn
+  const sideLabel = gSide.append("text")
+    .attr("x", 0).attr("y", -12)
+    .attr("font-size", "10px")
+    .attr("font-family", "'IBM Plex Sans', sans-serif");
+  sideLabel.append("tspan").attr("fill", "#999").text("Årlig förändring (%) ");
+  sideLabel.append("tspan").attr("fill", "#00664D").attr("font-weight", 600).text(k);
+
+  // Y-skala (sidograf)
+  const sDataMin = d3.min(changeData, d => d.pct) ?? -2;
+  const sDataMax = d3.max(changeData, d => d.pct) ?? 2;
+  const sRange = (sDataMax - sDataMin) || 1;
+  const sYScale = d3.scaleLinear()
+    .domain([
+      Math.min(0, sDataMin) - sRange * 0.15,
+      Math.max(0, sDataMax) + sRange * 0.15
+    ])
+    .range([sideH, 0]);
+
+  // Noll-linje
+  gSide.append("line")
+    .attr("x1", 0).attr("x2", innerW)
+    .attr("y1", sYScale(0)).attr("y2", sYScale(0))
+    .attr("stroke", "#888").attr("stroke-width", 1);
+
+  // Staplar
+  const nBars = changeData.length || 1;
+  const barW = (innerW / nBars) * 0.7;
+
+  const bars = gSide.selectAll(".change-bar")
+    .data(changeData)
+    .join("rect")
+    .attr("class", "change-bar")
+    .attr("x", d => xScale(d.år) - barW / 2)
+    .attr("width", barW)
+    .attr("fill", d => d.pct >= 0 ? "#00664D" : "#A51300")
+    .attr("opacity", 0.6)
+    .attr("y", sYScale(0))
+    .attr("height", 0);
+
+  // Animera staplar (staggerat från noll-linjen)
+  bars.transition()
+    .delay((d, i) => 300 + i * (900 / nBars))
+    .duration(400)
+    .ease(d3.easeCubicOut)
+    .attr("y", d => d.pct >= 0 ? sYScale(d.pct) : sYScale(0))
+    .attr("height", d => Math.abs(sYScale(d.pct) - sYScale(0)));
+
+  // Y-axel (sidograf)
+  gSide.append("g")
+    .call(d3.axisLeft(sYScale).ticks(4).tickFormat(d => {
+      const sign = d > 0 ? "+" : d < 0 ? "\u2212" : "";
+      return sign + Math.abs(d).toFixed(1).replace(".", ",") + " %";
+    }))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666").attr("font-size", "10px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  // Delad x-axel (under sidografen)
+  svg.append("g")
+    .attr("transform", `translate(${margin.left},${sideTop + sideH})`)
+    .call(d3.axisBottom(xScale).ticks(8).tickFormat(d3.format("d")))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666").attr("font-size", "12px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  // ===== ANIMATION: highlight-linjer ritar sig =====
+  gMain.selectAll(".hl-line").each(function () {
+    const path = d3.select(this);
+    const isAvg = path.classed("avg-line");
+    const len = this.getTotalLength();
+    path
+      .attr("stroke-dasharray", `${len} ${len}`)
+      .attr("stroke-dashoffset", len)
+      .transition()
+      .duration(1500)
+      .ease(d3.easeCubicInOut)
+      .attr("stroke-dashoffset", 0)
+      .on("end", function () {
+        // Återställ streckad stil för genomsnittslinjen
+        d3.select(this).attr("stroke-dasharray", isAvg ? "6,4" : null);
+      });
+  });
+
+  // ===== HOVER-SYNKRONISERING =====
+  // Crosshair — sträcker sig genom huvudgraf + gap + sidograf
+  const hoverLine = gMain.append("line")
+    .attr("y1", 0).attr("y2", mainInnerH + gap + sideH)
+    .attr("stroke", "#bbb").attr("stroke-width", 1)
+    .attr("stroke-dasharray", "4,3")
+    .style("opacity", 0).style("pointer-events", "none");
+
+  // Prick enbart på vald region
+  const hoverDot = meSerie
+    ? gMain.append("circle")
+        .attr("r", 5).attr("fill", "#00664D")
+        .attr("stroke", "#fff").attr("stroke-width", 2)
+        .style("opacity", 0).style("pointer-events", "none")
+    : null;
+
+  // Transparent overlay
+  const yearArr = meSerie ? meSerie.map(d => d.år) : years;
+  svg.append("rect")
+    .attr("x", margin.left).attr("y", margin.top)
+    .attr("width", innerW).attr("height", totalH - margin.top - margin.bottom)
+    .attr("fill", "transparent")
+    .on("mousemove", function (event) {
+      const [mx] = d3.pointer(event);
+      const xVal = xScale.invert(mx - margin.left);
+
+      // Snäpp till närmaste år
+      const idx = d3.bisector(d => d).left(yearArr, xVal, 1);
+      const y0 = yearArr[idx - 1];
+      const y1 = yearArr[idx];
+      if (y0 === undefined) return;
+      const snapYear = (!y1 || xVal - y0 < y1 - xVal) ? y0 : y1;
+      const cx = xScale(snapYear);
+
+      // Crosshair genom båda graferna
+      hoverLine.attr("x1", cx).attr("x2", cx).style("opacity", 1);
+
+      // Prick på vald region
+      if (hoverDot) {
+        const pt = meSerie.find(s => s.år === snapYear);
+        if (pt) {
+          hoverDot.attr("cx", cx).attr("cy", yScale(pt.värde)).style("opacity", 1);
+        } else {
+          hoverDot.style("opacity", 0);
+        }
+      }
+
+      // Sidograf: highlighta aktuell stapel
+      bars.attr("opacity", d => d.år === snapYear ? 0.9 : 0.25);
+
+      // Värde-display: År | Geografi | Index (period-rank) | Årsförändring (årsrank)
+      const meIdx = meSerie?.find(s => s.år === snapYear);
+      const cd = changeData.find(d => d.år === snapYear);
+      const myRank = rankings.get(snapYear)?.get(kod);
+      const myPeriod = periodRankings.get(snapYear)?.get(kod);
+      const tot = myPeriod?.total || myRank?.total || "";
+      const sep = `<span style="opacity:0.2;margin:0 6px">│</span>`;
+      let display = `<b>${k}</b>`;
+      if (meIdx) {
+        const idxCol = meIdx.värde >= 100 ? "#00664D" : "#A51300";
+        display += sep + `<span style="opacity:0.5">1999\u2013${snapYear}:</span><span style="color:${idxCol};font-weight:600;margin-left:4px">${meIdx.värde.toFixed(1).replace(".", ",")}</span>`;
+        if (myPeriod) display += `<span style="opacity:0.5;margin-left:4px">(${myPeriod.rank} av ${tot})</span>`;
+      }
+      if (cd) {
+        const col = cd.pct >= 0 ? "#00664D" : "#A51300";
+        const sign = cd.pct >= 0 ? "+" : "\u2212";
+        display += sep + `<span style="opacity:0.5">${snapYear}:</span><span style="color:${col};font-weight:600;margin-left:4px">${sign}${Math.abs(cd.pct).toFixed(1).replace(".", ",")}\u00a0%</span>`;
+        if (myRank) display += `<span style="opacity:0.5;margin-left:4px">(${myRank.rank} av ${tot})</span>`;
+      }
+      valueDisplay.html(display);
+    })
+    .on("mouseleave", () => {
+      hoverLine.style("opacity", 0);
+      if (hoverDot) hoverDot.style("opacity", 0);
+      bars.attr("opacity", 0.6);
+      valueDisplay.html("<span style='opacity:0.35'>Peka för värden</span>");
+    });
+
+  // Caption
+  container.append("div").attr("class", "graf-caption").text("Källa: SCB");
+
+  el.node().appendChild(container.node());
+}
+
+function renderPopContext(el_, kod, ctx) {
+  if (!ctx.befKontext) return;
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+
+  const k = namnFrånKod(kod, ctx);
+  const me = ctx.befKontext.find(d => d.kod === kod);
+  const riket = ctx.befKontext.find(d => d.typ === "riket");
+  if (!me || !riket) return;
+
+  const isLan = me.typ === "lan";
+  const parentKod = länKod(kod);
+  const parentLan = me.lan;
+  const lanData = parentKod ? ctx.befKontext.find(d => d.kod === parentKod) : null;
+  const peers = isLan
+    ? ctx.befKontext.filter(d => d.typ === "lan")
+    : ctx.befKontext.filter(d => d.typ === "kommun");
+  const nYears = 2025 - 1999;
+
+  const avg = n => Math.round(n / nYears * 10) / 10;
+  const sv = n => (n >= 0 ? "+" : "\u2212") + Math.abs(n).toFixed(1).replace(".", ",");
+  const fmtN = n => (n >= 0 ? "+" : "\u2212") + Math.abs(Math.round(n)).toLocaleString("sv-SE");
+
+  const sorted1ar = [...peers].sort((a, b) => b.tillvaxt_1ar - a.tillvaxt_1ar);
+  const rank1ar = sorted1ar.findIndex(d => d.kod === kod) + 1;
+
+  const absPerAr = me.bef_1999 ? Math.round((me.bef - me.bef_1999) / nYears) : 0;
+  const abs1ar = me.bef_foreg ? me.bef - me.bef_foreg : 0;
+
+  const kpi = el.append("div").attr("class", "ctx-kpi");
+  const row = kpi.append("div").attr("class", "ctx-kpi-row");
+
+  const b1 = row.append("div").attr("class", "ctx-kpi-block");
+  b1.append("div").attr("class", "ctx-kpi-num").text(sv(avg(me.tillvaxt_1999)) + "\u00a0% per år");
+  b1.append("div").attr("class", "ctx-kpi-label").text("sedan 2000");
+  b1.append("div").attr("class", "ctx-kpi-abs").text(fmtN(absPerAr) + " invånare per år");
+
+  let ref1 = `Riket ${sv(avg(riket.tillvaxt_1999))}\u00a0%`;
+  if (lanData) ref1 += ` \u00b7 ${parentLan} ${sv(avg(lanData.tillvaxt_1999))}\u00a0%`;
+  if (isLan && me.rank_lan) ref1 += `\n${ordinalSv(me.rank_lan)} av ${me.antal_lan} län`;
+  else if (me.rank_alla) {
+    ref1 += `\n${ordinalSv(me.rank_alla)} av ${me.antal_alla} kommuner`;
+    if (me.rank_ilan && parentLan) ref1 += `, ${ordinalSv(me.rank_ilan)} i ${parentLan}`;
+  }
+  b1.append("div").attr("class", "ctx-kpi-ref").html(ref1.replace("\n", "<br>"));
+
+  const b2 = row.append("div").attr("class", "ctx-kpi-block");
+  b2.append("div").attr("class", "ctx-kpi-num").text(sv(me.tillvaxt_1ar) + "\u00a0%");
+  b2.append("div").attr("class", "ctx-kpi-label").text("senaste året");
+  b2.append("div").attr("class", "ctx-kpi-abs").text(fmtN(abs1ar) + " invånare");
+
+  let ref2 = `Riket ${sv(riket.tillvaxt_1ar)}\u00a0%`;
+  if (lanData) ref2 += ` \u00b7 ${parentLan} ${sv(lanData.tillvaxt_1ar)}\u00a0%`;
+  ref2 += `\n${ordinalSv(rank1ar)} av ${peers.length} ${isLan ? "län" : "kommuner"}`;
+  ref2 += ` \u00b7 ${me.bef.toLocaleString("sv-SE")} inv.`;
+  b2.append("div").attr("class", "ctx-kpi-ref").html(ref2.replace("\n", "<br>"));
+}
+
+// ============ RENDERARE: FLYTTNETTO ============
+
+function renderFlyttnetto(el_, kod, ctx) {
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+  if (!ctx.flyttData) return;
+
+  const k = namnFrånKod(kod, ctx);
+  const meMeta = ctx.regMeta?.find(r => r.kod === kod);
+  const isLan = meMeta && meMeta.typ === "lan";
+
+  // Bygg lista av koder att visa
+  let showKods;
+  if (isLan) {
+    showKods = ctx.regMeta.filter(r => r.typ === "lan").map(r => r.kod);
+    showKods.push("00"); // Riket
+  } else {
+    const parentLan = meMeta ? meMeta.lan : "Halland";
+    const parentKod = ctx.regMeta.find(r => r.typ === "lan" && r.region === parentLan)?.kod;
+    showKods = ctx.regMeta.filter(r => r.typ === "kommun" && r.lan === parentLan).map(r => r.kod);
+    if (parentKod) showKods.push(parentKod);
+    showKods.push("00"); // Riket
+  }
+
+  const raw = ctx.flyttData.filter(d => showKods.includes(d.kod));
+
+  // Measure 1: Flyttnetto (antal)
+  const nettoData = raw.map(d => ({ år: d.ar, region: d.region, värde: d.flyttnetto }));
+
+  // Measure 2: Inflyttningar
+  const inData = raw.map(d => ({ år: d.ar, region: d.region, värde: d.inflyttningar }));
+
+  // Measure 3: Utflyttningar
+  const utData = raw.map(d => ({ år: d.ar, region: d.region, värde: d.utflyttningar }));
+
+  const measures = [
+    {
+      key: "netto", label: "Inrikes flyttnetto",
+      filterLabel: "Flyttnetto",
+      subtitle: `Antal personer, 1990\u20132025`,
+      data: nettoData, yLabel: "Flyttnetto", yMin: "auto",
+      hline: 0, formatY: d => d.toLocaleString("sv-SE")
+    },
+    {
+      key: "in", label: "Inrikes inflyttningar",
+      filterLabel: "Inflyttningar",
+      subtitle: `Antal inrikes inflyttningar, 1990\u20132025`,
+      data: inData, yLabel: "Inflyttningar", yMin: "auto",
+      formatY: d => d.toLocaleString("sv-SE")
+    },
+    {
+      key: "ut", label: "Inrikes utflyttningar",
+      filterLabel: "Utflyttningar",
+      subtitle: `Antal inrikes utflyttningar, 1990\u20132025`,
+      data: utData, yLabel: "Utflyttningar", yMin: "auto",
+      formatY: d => d.toLocaleString("sv-SE")
+    }
+  ];
+
+  // Highlight: namn (matchas mot color-fältet "region" i linjediagram)
+  const hl = [k];
+  if (!isLan && meMeta && meMeta.lan) hl.push(meMeta.lan);
+  if (k !== "Riket") hl.push("Riket");
+
+  import("../linjediagram.js").then(({ linjediagram }) => {
+    const node = linjediagram(nettoData, {
+      x: "år", y: "värde", color: "region",
+      title: "Inrikes flyttnetto",
+      caption: "Källa: SCB",
+      measures,
+      highlight: hl,
+      interactive: true,
+      animate: true
+    });
+    el.node().appendChild(node);
+  });
+}
+
+// ============ RENDERARE: KOMPONENTER (linjediagram) ============
+
+// Gemensam hjälpfunktion: flerlinjesdiagram för en region
+function renderMultiLine(el_, { title, subtitle, caption, series, raw, xKey, fillBetween }) {
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+  if (!raw.length) return;
+
+  const autoWidth = 700;
+  const height = 420;
+  const margin = { top: 12, right: 100, bottom: 32, left: 52 };
+  const innerW = autoWidth - margin.left - margin.right;
+  const innerH = height - margin.top - margin.bottom;
+
+  const container = d3.create("div")
+    .attr("class", "graf-container")
+    .style("position", "relative");
+
+  const header = container.append("div").attr("class", "graf-header");
+  header.append("div").attr("class", "graf-title").text(title);
+  header.append("div").attr("class", "graf-subtitle").text(subtitle);
+
+  const valueDisplay = container.append("div")
+    .attr("class", "graf-value-display")
+    .style("min-height", "20px")
+    .html("<span style='opacity:0.35'>Peka för värden</span>");
+
+  const svgContainer = container.append("div").attr("class", "graf-svg-container");
+  const svg = svgContainer.append("svg")
+    .attr("viewBox", `0 0 ${autoWidth} ${height}`)
+    .attr("preserveAspectRatio", "xMidYMid meet")
+    .attr("class", "graf-svg");
+
+  const g = svg.append("g").attr("transform", `translate(${margin.left},${margin.top})`);
+
+  // Skalor
+  const xScale = d3.scaleLinear()
+    .domain(d3.extent(raw, d => d[xKey]))
+    .range([0, innerW]);
+
+  // Filtrera bort dolda serier (netto ritas inte, men finns i hover)
+  const visibleSeries = series.filter(s => !s.hidden);
+
+  // Y-skala baseras enbart på synliga serier
+  let allVals = [];
+  visibleSeries.forEach(s => { allVals.push(...raw.map(d => d[s.key] || 0)); });
+  const dataMin = d3.min(allVals);
+  const dataMax = d3.max(allVals);
+  const range = (dataMax - dataMin) || 1;
+  const needsZero = visibleSeries.some(s => s.hline0);
+
+  const yLo = needsZero ? Math.min(0, dataMin) - range * 0.08 : dataMin - range * 0.08;
+  const yHi = needsZero ? Math.max(0, dataMax) + range * 0.08 : dataMax + range * 0.08;
+  const yScale = d3.scaleLinear().domain([yLo, yHi]).range([innerH, 0]);
+
+  // Grid
+  const yTicks = yScale.ticks(6);
+  g.append("g").attr("class", "grid-lines")
+    .selectAll("line")
+    .data(yTicks.filter(t => t !== 0))
+    .join("line")
+    .attr("x1", 0).attr("x2", innerW)
+    .attr("y1", d => yScale(d)).attr("y2", d => yScale(d))
+    .attr("stroke", "#ebebeb").attr("stroke-width", 0.75)
+    .attr("stroke-dasharray", "4,4");
+
+  // Noll-linje om det finns negativa värden
+  if (needsZero) {
+    g.append("line")
+      .attr("x1", 0).attr("x2", innerW)
+      .attr("y1", yScale(0)).attr("y2", yScale(0))
+      .attr("stroke", "#888").attr("stroke-width", 1.2);
+  }
+
+  // --- Surplus/deficit-yta mellan två linjer ---
+  if (fillBetween) {
+    const { upper, lower, posColor, negColor } = fillBetween;
+    const clipId = "fb-" + Math.random().toString(36).slice(2, 8);
+    const defs = svg.append("defs");
+
+    // Area från upper ned till lower
+    const areaGen = d3.area()
+      .x(d => xScale(d[xKey]))
+      .y0(d => yScale(d[lower] || 0))
+      .y1(d => yScale(d[upper] || 0))
+      .curve(d3.curveMonotoneX);
+
+    // ClipPath: allt ovanför lower-linjen → visar grön där upper > lower
+    const upperLine = d3.line()
+      .x(d => xScale(d[xKey]))
+      .y(d => yScale(d[upper] || 0))
+      .curve(d3.curveMonotoneX);
+    const lowerLine = d3.line()
+      .x(d => xScale(d[xKey]))
+      .y(d => yScale(d[lower] || 0))
+      .curve(d3.curveMonotoneX);
+
+    // ClipPath pos: allt under upper-linjen (upper > lower → surplus)
+    defs.append("clipPath").attr("id", `${clipId}-pos`)
+      .append("path")
+      .datum(raw)
+      .attr("d", d3.area()
+        .x(d => xScale(d[xKey]))
+        .y0(d => yScale(d[upper] || 0))
+        .y1(innerH + 10)
+        .curve(d3.curveMonotoneX));
+
+    // ClipPath neg: allt ovanför upper-linjen (lower > upper → deficit)
+    defs.append("clipPath").attr("id", `${clipId}-neg`)
+      .append("path")
+      .datum(raw)
+      .attr("d", d3.area()
+        .x(d => xScale(d[xKey]))
+        .y0(-10)
+        .y1(d => yScale(d[upper] || 0))
+        .curve(d3.curveMonotoneX));
+
+    // Area lower→upper, klippt för surplus (grön)
+    g.append("path")
+      .datum(raw)
+      .attr("class", "fill-surplus")
+      .attr("d", areaGen)
+      .attr("clip-path", `url(#${clipId}-pos)`)
+      .attr("fill", posColor || "#00664D")
+      .attr("fill-opacity", 0)
+      .transition().delay(600).duration(800).ease(d3.easeCubicOut)
+      .attr("fill-opacity", 0.18);
+
+    // Area lower→upper, klippt för deficit (röd)
+    g.append("path")
+      .datum(raw)
+      .attr("class", "fill-deficit")
+      .attr("d", areaGen)
+      .attr("clip-path", `url(#${clipId}-neg)`)
+      .attr("fill", negColor || "#A51300")
+      .attr("fill-opacity", 0)
+      .transition().delay(600).duration(800).ease(d3.easeCubicOut)
+      .attr("fill-opacity", 0.18);
+  }
+
+  // Linjer (bara synliga serier)
+  const lineFn = d3.line().curve(d3.curveMonotoneX);
+
+  visibleSeries.forEach(s => {
+    const lineData = raw.map(d => [xScale(d[xKey]), yScale(d[s.key] || 0)]);
+
+    const path = g.append("path")
+      .datum(lineData)
+      .attr("class", "ml-line")
+      .attr("d", lineFn)
+      .attr("fill", "none")
+      .attr("stroke", s.color)
+      .attr("stroke-width", s.bold ? 2.5 : 1.8)
+      .attr("stroke-dasharray", s.dashed ? "6,4" : null)
+      .attr("opacity", s.bold ? 1 : 0.8);
+
+    // Rita-animation
+    const len = path.node().getTotalLength();
+    path
+      .attr("stroke-dasharray", `${len} ${len}`)
+      .attr("stroke-dashoffset", len)
+      .transition()
+      .duration(1500)
+      .ease(d3.easeCubicInOut)
+      .attr("stroke-dashoffset", 0)
+      .on("end", function() {
+        d3.select(this).attr("stroke-dasharray", s.dashed ? "6,4" : null);
+      });
+
+    // Ändpunkt
+    const last = raw[raw.length - 1];
+    g.append("circle")
+      .attr("cx", xScale(last[xKey]))
+      .attr("cy", yScale(last[s.key] || 0))
+      .attr("r", s.bold ? 4 : 3)
+      .attr("fill", s.color)
+      .attr("stroke", "#fff").attr("stroke-width", 1.5)
+      .attr("opacity", 0)
+      .transition().delay(1400).duration(300).attr("opacity", 1);
+  });
+
+  // Direktetiketter till höger (bara synliga serier)
+  const labelDefs = visibleSeries.map(s => {
+    const last = raw[raw.length - 1];
+    return { y: yScale(last[s.key] || 0), text: s.label, color: s.color, bold: s.bold };
+  });
+  // Kollisionshantering
+  labelDefs.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < labelDefs.length; i++) {
+    if (labelDefs[i].y - labelDefs[i - 1].y < 14)
+      labelDefs[i].y = labelDefs[i - 1].y + 14;
+  }
+  const labelsG = g.append("g");
+  for (const lb of labelDefs) {
+    labelsG.append("text")
+      .attr("x", innerW + 8).attr("y", lb.y).attr("dy", "0.35em")
+      .attr("fill", lb.color)
+      .attr("font-size", "11px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif")
+      .attr("font-weight", lb.bold ? 600 : 400)
+      .text(lb.text)
+      .attr("opacity", 0)
+      .transition().delay(1200).duration(300).attr("opacity", 1);
+  }
+
+  // Axlar
+  g.append("g")
+    .attr("transform", `translate(0,${innerH})`)
+    .call(d3.axisBottom(xScale).ticks(8).tickFormat(d3.format("d")))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666").attr("font-size", "12px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  g.append("g")
+    .call(d3.axisLeft(yScale).ticks(6).tickFormat(d => {
+      if (needsZero && d === 0) return "0";
+      if (needsZero) return (d > 0 ? "+" : "\u2212") + fmt(Math.abs(d));
+      return fmt(d);
+    }))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666").attr("font-size", "11px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  // Hover
+  const hoverLine = g.append("line")
+    .attr("y1", 0).attr("y2", innerH)
+    .attr("stroke", "#bbb").attr("stroke-width", 1)
+    .attr("stroke-dasharray", "4,3")
+    .style("opacity", 0).style("pointer-events", "none");
+
+  const hoverDots = series.map(s =>
+    g.append("circle")
+      .attr("r", 4).attr("fill", s.color)
+      .attr("stroke", "#fff").attr("stroke-width", 2)
+      .style("opacity", 0).style("pointer-events", "none")
+  );
+
+  const bisect = d3.bisector(d => d[xKey]).left;
+
+  svg.append("rect")
+    .attr("x", margin.left).attr("y", margin.top)
+    .attr("width", innerW).attr("height", innerH)
+    .attr("fill", "transparent")
+    .on("mousemove", function(event) {
+      const [mx] = d3.pointer(event);
+      const x0 = xScale.invert(mx - margin.left);
+      const i = bisect(raw, x0, 1);
+      const d0 = raw[i - 1];
+      const d1 = raw[i];
+      if (!d0) return;
+      const d = (!d1 || x0 - d0[xKey] < d1[xKey] - x0) ? d0 : d1;
+      const cx = xScale(d[xKey]);
+
+      hoverLine.attr("x1", cx).attr("x2", cx).style("opacity", 1);
+
+      series.forEach((s, si) => {
+        const v = d[s.key] || 0;
+        hoverDots[si].attr("cx", cx).attr("cy", yScale(v)).style("opacity", 1);
+      });
+
+      const sep = `<span style="opacity:0.2;margin:0 6px">│</span>`;
+      const compFmt = (v, c) => `<span style="color:${c};font-weight:600">${needsZero ? ((v >= 0 ? "+" : "\u2212") + fmt(Math.abs(v))) : fmt(v)}</span>`;
+      let html = `<b>${d[xKey]}</b>`;
+      series.forEach(s => {
+        const lbl = s.shortLabel || s.label;
+        const capLbl = lbl.charAt(0).toUpperCase() + lbl.slice(1);
+        html += sep + compFmt(d[s.key] || 0, s.color) + `<span style="opacity:0.5;margin-left:4px">${capLbl}</span>`;
+      });
+      valueDisplay.html(html);
+    })
+    .on("mouseleave", () => {
+      hoverLine.style("opacity", 0);
+      hoverDots.forEach(dot => dot.style("opacity", 0));
+      valueDisplay.html("<span style='opacity:0.35'>Peka för värden</span>");
+    });
+
+  container.append("div").attr("class", "graf-caption").text(caption || "Källa: SCB");
+  el.node().appendChild(container.node());
+}
+
+function renderKomponenter(el_, kod, ctx) {
+  const k = namnFrånKod(kod, ctx);
+  const raw = (ctx.befData || [])
+    .filter(d => d.kod === kod && d.fodelsenetto != null)
+    .sort((a, b) => a.ar - b.ar);
+
+  renderMultiLine(el_, {
+    title: "Befolkningsutvecklingens komponenter",
+    subtitle: `Födelsenetto, inrikes och utrikes flyttnetto, ${k}, ${raw.length ? raw[0].ar : ""}\u2013${raw.length ? raw[raw.length - 1].ar : ""}`,
+    caption: "Källa: SCB",
+    xKey: "ar",
+    raw,
+    series: [
+      { key: "fodelsenetto",  label: "Födelsenetto",       shortLabel: "födelse",  color: "#2DB8F6", hline0: true, bold: false },
+      { key: "inrikes_netto", label: "Inrikes flyttnetto", shortLabel: "inrikes",  color: "#FF7E00", hline0: true, bold: false },
+      { key: "utrikes_netto", label: "Utrikes flyttnetto", shortLabel: "utrikes",  color: "#433C9D", hline0: true, bold: false }
+    ]
+  });
+}
+
+// ============ RENDERARE: FÖDELSENETTO ============
+
+function renderFodelsenetto(el_, kod, ctx) {
+  const k = namnFrånKod(kod, ctx);
+  const raw = (ctx.befData || [])
+    .filter(d => d.kod === kod && d.fodda != null)
+    .sort((a, b) => a.ar - b.ar);
+
+  renderMultiLine(el_, {
+    title: "Födda och döda",
+    subtitle: `Födda, döda och födelsenetto, ${k}, ${raw.length ? raw[0].ar : ""}\u2013${raw.length ? raw[raw.length - 1].ar : ""}`,
+    caption: "Källa: SCB",
+    xKey: "ar",
+    raw,
+    fillBetween: { upper: "fodda", lower: "doda", posColor: "#00664D", negColor: "#A51300" },
+    series: [
+      { key: "fodda",         label: "Födda",         shortLabel: "födda",  color: "#00664D", hline0: false, bold: false },
+      { key: "doda",          label: "Döda",          shortLabel: "döda",   color: "#A51300", hline0: false, bold: false },
+      { key: "fodelsenetto",  label: "Födelsenetto",  shortLabel: "netto",  color: "#2DB8F6", hline0: true,  bold: true, hidden: true }
+    ]
+  });
+}
+
+// ============ RENDERARE: UTRIKES FLYTTNETTO ============
+
+function renderUtrikesNetto(el_, kod, ctx) {
+  const k = namnFrånKod(kod, ctx);
+  const raw = (ctx.befData || [])
+    .filter(d => d.kod === kod && d.invandring != null)
+    .sort((a, b) => a.ar - b.ar);
+
+  renderMultiLine(el_, {
+    title: "Utrikes flyttningar",
+    subtitle: `Invandring, utvandring och netto, ${k}, ${raw.length ? raw[0].ar : ""}\u2013${raw.length ? raw[raw.length - 1].ar : ""}`,
+    caption: "Källa: SCB",
+    xKey: "ar",
+    raw,
+    fillBetween: { upper: "invandring", lower: "utvandring", posColor: "#00664D", negColor: "#A51300" },
+    series: [
+      { key: "invandring",    label: "Invandring",          shortLabel: "invandring",  color: "#00664D", hline0: false, bold: false },
+      { key: "utvandring",    label: "Utvandring",          shortLabel: "utvandring",  color: "#A51300", hline0: false, bold: false },
+      { key: "utrikes_netto", label: "Utrikes flyttnetto",  shortLabel: "netto",       color: "#2DB8F6", hline0: true,  bold: true, hidden: true }
+    ]
+  });
+}
+
+// ============ RENDERARE: INRIKES FLYTTNETTO ============
+
+function renderInrikesNetto(el_, kod, ctx) {
+  const k = namnFrånKod(kod, ctx);
+  const raw = (ctx.befData || [])
+    .filter(d => d.kod === kod && d.inrikes_in != null)
+    .sort((a, b) => a.ar - b.ar);
+
+  renderMultiLine(el_, {
+    title: "Inrikes flyttningar",
+    subtitle: `Inflyttningar, utflyttningar och netto, ${k}, ${raw.length ? raw[0].ar : ""}\u2013${raw.length ? raw[raw.length - 1].ar : ""}`,
+    caption: "Källa: SCB",
+    xKey: "ar",
+    raw,
+    fillBetween: { upper: "inrikes_in", lower: "inrikes_ut", posColor: "#00664D", negColor: "#A51300" },
+    series: [
+      { key: "inrikes_in",    label: "Inflyttningar",        shortLabel: "inflyttade",  color: "#00664D", hline0: false, bold: false },
+      { key: "inrikes_ut",    label: "Utflyttningar",        shortLabel: "utflyttade",  color: "#A51300", hline0: false, bold: false },
+      { key: "inrikes_netto", label: "Inrikes flyttnetto",   shortLabel: "netto",       color: "#2DB8F6", hline0: true,  bold: true, hidden: true }
+    ]
+  });
+}
+
+// ============ RENDERARE: KOMPONENTJÄMFÖRELSE MED PERIODVÄLJARE ============
+//
+// Layout: 3 horisontella beeswarm-strips (en per komponent).
+// Periodväljare (2000–09, 2010–19, 2020–24) bläddrar mellan decennier.
+
+function renderKomponentJamforelse(el_, kod, ctx) {
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+  if (!ctx.befData || !ctx.regMeta) return;
+
+  const k = namnFrånKod(kod, ctx);
+  const meMeta = ctx.regMeta?.find(r => r.kod === kod);
+  const isLan = meMeta && meMeta.typ === "lan";
+
+  const peers = isLan
+    ? ctx.regMeta.filter(r => r.typ === "lan")
+    : ctx.regMeta.filter(r => r.typ === "kommun");
+  const peerKods = new Set(peers.map(r => r.kod));
+
+  const kompData = ctx.befData.filter(d =>
+    peerKods.has(d.kod) && d.fodelsenetto != null && d.befolkning > 0
+  );
+  const byKod = d3.group(kompData, d => d.kod);
+
+  const mainColor = "#00664D";
+  const comps = [
+    { key: "fodelsenetto",  label: "Födelsenetto" },
+    { key: "inrikes_netto", label: "Inrikes flytt" },
+    { key: "utrikes_netto", label: "Utrikes flytt" }
+  ];
+  // Senaste år i datan
+  const senAr = d3.max(kompData, d => d.ar) || 2024;
+
+  const periods = [
+    { label: "2000\u201309", min: 2000, max: 2009 },
+    { label: "2010\u201319", min: 2010, max: 2019 },
+    { label: "2020\u201324", min: 2020, max: 2024 },
+    { label: `${senAr}`, min: senAr, max: senAr },
+    { label: "2000\u2013" + String(senAr).slice(2), min: 2000, max: senAr }
+  ];
+
+  // Beräkna snitt per 1 000 inv för varje region × komponent × period
+  // facetData[comp][period] = [{region, kod, värde}]
+  const facetData = comps.map(comp =>
+    periods.map(per => {
+      const pts = [];
+      for (const [kodVal, rows] of byKod) {
+        if (!peerKods.has(kodVal)) continue;
+        const inPeriod = rows.filter(d => d.ar >= per.min && d.ar <= per.max);
+        if (!inPeriod.length) continue;
+        const avg = d3.mean(inPeriod, d => (d[comp.key] || 0) / d.befolkning * 1000);
+        pts.push({
+          region: namnFrånKod(kodVal, ctx),
+          kod: kodVal,
+          värde: Math.round(avg * 10) / 10
+        });
+      }
+      return pts;
+    })
+  );
+
+  // Beräkna ranking per komponent × period (högst värde = rank 1)
+  facetData.forEach((compPeriods) => {
+    compPeriods.forEach(pts => {
+      const sorted = [...pts].sort((a, b) => b.värde - a.värde);
+      sorted.forEach((d, i) => { d.rank = i + 1; });
+    });
+  });
+
+  // Beräkna median per komponent × period
+  // medians[comp][period] = medianvärde
+  const medians = facetData.map(compPeriods =>
+    compPeriods.map(pts => {
+      const vals = pts.map(d => d.värde).sort((a, b) => a - b);
+      return d3.median(vals) || 0;
+    })
+  );
+
+  // Gemensam x-domän: P2–P98 över alla komponenter och perioder, med clamp
+  const allValsGlobal = facetData.flat(2).map(d => d.värde).sort((a, b) => a - b);
+  const p2 = d3.quantile(allValsGlobal, 0.02) || 0;
+  const p98 = d3.quantile(allValsGlobal, 0.98) || 0;
+  const pSpan = p98 - p2 || 10;
+  const pPad = pSpan * 0.08;
+  const globalDomain = [p2 - pPad, p98 + pPad];
+  const compDomains = comps.map(() => globalDomain);
+
+  // Förberäkna beeswarm-simulationer för alla perioder
+  const stripW = 540, stripH = 110;
+  const compGap = 28;
+  const margin = { top: 10, right: 16, bottom: 28, left: 110 };
+  const totalW = margin.left + stripW + margin.right;
+  const totalH = margin.top + 3 * stripH + 2 * compGap + margin.bottom;
+  const r = isLan ? 5 : 2.8;
+
+  // simData[comp][period] = [{...pt, x, y}]
+  // Outliers utanför P2–P98 clampas till skalans kanter
+  const simData = comps.map((comp, ci) => {
+    const xScale = d3.scaleLinear().domain(compDomains[ci]).range([0, stripW]).clamp(true);
+    return periods.map((per, pi) => {
+      const data = facetData[ci][pi];
+      const nodes = data.map(d => ({ ...d, x: xScale(d.värde), y: stripH / 2, clamped: d.värde < globalDomain[0] || d.värde > globalDomain[1] }));
+      const sim = d3.forceSimulation(nodes)
+        .force("x", d3.forceX(d => xScale(d.värde)).strength(1))
+        .force("y", d3.forceY(stripH / 2).strength(0.15))
+        .force("collide", d3.forceCollide(r + 0.5))
+        .stop();
+      for (let i = 0; i < 120; i++) sim.tick();
+      nodes.forEach(d => { d.y = Math.max(r, Math.min(stripH - r, d.y)); });
+      return nodes;
+    });
+  });
+
+  // Container
+  const container = d3.create("div")
+    .attr("class", "graf-container")
+    .style("position", "relative");
+
+  const header = container.append("div").attr("class", "graf-header");
+  header.append("div").attr("class", "graf-title")
+    .text("Befolkningskomponenter i jämförelse");
+  const subtitleEl = header.append("div").attr("class", "graf-subtitle");
+  function updateSubtitle(pi) {
+    const per = periods[pi];
+    const single = per.min === per.max;
+    const peerLabel = isLan ? "Sveriges " + peers.length + " län" : "Sveriges " + peers.length + " kommuner";
+    subtitleEl.text(single
+      ? `Per 1\u00a0000 invånare ${per.label}, ${peerLabel}`
+      : `Årligt genomsnitt per 1\u00a0000 invånare ${per.label}, ${peerLabel}`);
+  }
+  updateSubtitle(3);
+
+  // Periodväljare
+  const filterBar = container.append("div")
+    .style("display", "flex").style("gap", "6px")
+    .style("justify-content", "center").style("margin", "10px 0 4px");
+
+  let activePeriod = 3; // Senaste året som default
+
+  const buttons = periods.map((per, pi) => {
+    const btn = filterBar.append("button")
+      .text(per.label)
+      .style("font-family", "'IBM Plex Sans', sans-serif")
+      .style("font-size", "12px")
+      .style("font-weight", "600")
+      .style("padding", "5px 14px")
+      .style("border-radius", "20px")
+      .style("border", "1.5px solid")
+      .style("cursor", "pointer")
+      .style("transition", "all 0.2s ease")
+      .on("click", () => {
+        activePeriod = pi;
+        updateButtons();
+        updateSubtitle(pi);
+        drawStrips(pi);
+      });
+    return btn;
+  });
+
+  function updateButtons() {
+    buttons.forEach((btn, i) => {
+      const active = i === activePeriod;
+      btn
+        .style("background", active ? "#1a1a2e" : "transparent")
+        .style("color", active ? "#fff" : "#666")
+        .style("border-color", active ? "#1a1a2e" : "#ccc");
+    });
+  }
+  updateButtons();
+
+  const valueDisplay = container.append("div")
+    .attr("class", "graf-value-display")
+    .style("min-height", "20px")
+    .html("<span style='opacity:0.35'>Peka för värden</span>");
+
+  const svgContainer = container.append("div").attr("class", "graf-svg-container");
+  const svg = svgContainer.append("svg")
+    .attr("viewBox", `0 0 ${totalW} ${totalH}`)
+    .attr("preserveAspectRatio", "xMidYMid meet")
+    .attr("class", "graf-svg");
+
+  // Statiska element: komponentrubriker + bakgrundsfält + noll-linjer + x-axlar
+  comps.forEach((comp, ci) => {
+    const compY = margin.top + ci * (stripH + compGap);
+    const xScale = d3.scaleLinear().domain(compDomains[ci]).range([0, stripW]);
+
+    // Komponentrubrik
+    svg.append("text")
+      .attr("x", margin.left - 12)
+      .attr("y", compY + stripH / 2)
+      .attr("text-anchor", "end")
+      .attr("dominant-baseline", "middle")
+      .attr("fill", mainColor)
+      .attr("font-size", "12px")
+      .attr("font-weight", 600)
+      .attr("font-family", "'IBM Plex Sans', sans-serif")
+      .text(comp.label);
+
+    const g = svg.append("g").attr("transform", `translate(${margin.left},${compY})`);
+
+    // Inramning per komponentrad
+    g.append("rect")
+      .attr("width", stripW).attr("height", stripH)
+      .attr("fill", "none")
+      .attr("stroke", "#e0e0e0").attr("stroke-width", 1)
+      .attr("rx", 4);
+
+    // Streckade gridlinjer
+    const ticks = xScale.ticks(7);
+    ticks.forEach(tv => {
+      const tx = xScale(tv);
+      if (tx >= 0 && tx <= stripW) {
+        g.append("line")
+          .attr("x1", tx).attr("x2", tx)
+          .attr("y1", 0).attr("y2", stripH)
+          .attr("stroke", tv === 0 ? "#bbb" : "#ebebeb")
+          .attr("stroke-width", tv === 0 ? 1 : 0.75)
+          .attr("stroke-dasharray", tv === 0 ? "none" : "4,4");
+      }
+    });
+
+    // X-axel (bara sista raden)
+    if (ci === comps.length - 1) {
+      g.append("g")
+        .attr("transform", `translate(0,${stripH})`)
+        .call(d3.axisBottom(xScale).ticks(7).tickFormat(d => {
+          if (d === 0) return "0";
+          const sign = d > 0 ? "+" : "\u2212";
+          return sign + Math.abs(d).toFixed(0);
+        }))
+        .call(ax => ax.select(".domain").remove())
+        .call(ax => ax.selectAll(".tick line").remove())
+        .call(ax => ax.selectAll(".tick text")
+          .attr("fill", "#999").attr("font-size", "9px")
+          .attr("font-family", "'IBM Plex Sans', sans-serif"));
+    }
+  });
+
+  // Dynamiska grupper (en per komponent) för prickar + etiketter
+  const stripGroups = comps.map((comp, ci) => {
+    const compY = margin.top + ci * (stripH + compGap);
+    return svg.append("g")
+      .attr("class", "strip-dots")
+      .attr("transform", `translate(${margin.left},${compY})`);
+  });
+
+  function drawStrips(pi) {
+    const nPeers = facetData[0][pi].length;
+
+    comps.forEach((comp, ci) => {
+      const g = stripGroups[ci];
+      const xScale = d3.scaleLinear().domain(compDomains[ci]).range([0, stripW]).clamp(true);
+      const nodes = simData[ci][pi];
+      const per = periods[pi];
+      const med = medians[ci][pi];
+
+      // Medianlinje (uppdateras per period)
+      g.selectAll(".median-line").remove();
+      g.selectAll(".median-label").remove();
+      const mx = xScale(med);
+      g.append("line")
+        .attr("class", "median-line")
+        .attr("x1", mx).attr("x2", mx)
+        .attr("y1", 0).attr("y2", stripH)
+        .attr("stroke", "#666")
+        .attr("stroke-width", 1)
+        .attr("stroke-dasharray", "4,3")
+        .attr("stroke-opacity", 0.6);
+      g.append("text")
+        .attr("class", "median-label")
+        .attr("x", mx).attr("y", -4)
+        .attr("text-anchor", "middle")
+        .attr("font-family", "'IBM Plex Sans', sans-serif")
+        .attr("font-size", "9px").attr("font-weight", 500)
+        .attr("fill", "#666")
+        .text("Median");
+
+      // Uppdatera prickar med transition
+      const dots = g.selectAll(".dot").data(nodes, d => d.kod);
+
+      dots.join(
+        enter => enter.append("circle")
+          .attr("class", "dot")
+          .attr("cx", d => d.x)
+          .attr("cy", d => d.y)
+          .attr("r", 0)
+          .attr("fill", d => d.kod === kod ? mainColor : "#d0d0d0")
+          .attr("stroke", d => d.kod === kod ? "#fff" : "none")
+          .attr("stroke-width", d => d.kod === kod ? 2 : 0)
+          .attr("opacity", d => d.kod === kod ? 1 : 0.5)
+          .style("cursor", "pointer")
+          .call(e => e.transition().duration(400).attr("r", d => d.kod === kod ? r + 1.5 : r)),
+        update => update
+          .call(u => u.transition().duration(400)
+            .attr("cx", d => d.x)
+            .attr("cy", d => d.y)),
+        exit => exit
+          .call(x => x.transition().duration(200).attr("r", 0).remove())
+      );
+
+      // Hover-hantering (binda om efter join)
+      g.selectAll(".dot")
+        .on("mouseenter", function(event, d) {
+          d3.select(this)
+            .attr("r", r + 2.5)
+            .attr("fill", mainColor)
+            .attr("stroke", "#fff").attr("stroke-width", 2)
+            .attr("opacity", 1);
+          const sign = d.värde >= 0 ? "+" : "\u2212";
+          const val = `${sign}${Math.abs(d.värde).toFixed(1).replace(".", ",")}`;
+          const sep = `<span style="opacity:0.2;margin:0 6px">│</span>`;
+          valueDisplay.html(
+            `<b>${d.region}</b>${sep}` +
+            `<span style="color:${mainColor};font-weight:600">${val}</span>${sep}` +
+            `<span style="opacity:0.5">${d.rank} av ${nPeers}</span>${sep}` +
+            `<span style="opacity:0.5">${comp.label}</span>${sep}` +
+            `<span style="opacity:0.5">${per.label}</span>`
+          );
+        })
+        .on("mouseleave", function(event, d) {
+          d3.select(this)
+            .attr("r", d.kod === kod ? r + 1.5 : r)
+            .attr("fill", d.kod === kod ? mainColor : "#d0d0d0")
+            .attr("stroke", d.kod === kod ? "#fff" : "none")
+            .attr("stroke-width", d.kod === kod ? 2 : 0)
+            .attr("opacity", d.kod === kod ? 1 : 0.5);
+          valueDisplay.html("<span style='opacity:0.35'>Peka för värden</span>");
+        });
+
+      // Highlight-etikett
+      g.selectAll(".hl-label").remove();
+      const me = nodes.find(d => d.kod === kod);
+      if (me) {
+        const sign = me.värde >= 0 ? "+" : "\u2212";
+        const above = me.y > stripH / 2;
+        g.append("text")
+          .attr("class", "hl-label")
+          .attr("x", me.x)
+          .attr("y", above ? me.y + r + 11 : me.y - r - 4)
+          .attr("text-anchor", "middle")
+          .attr("fill", mainColor)
+          .attr("font-size", "9px")
+          .attr("font-weight", 700)
+          .attr("font-family", "'IBM Plex Sans', sans-serif")
+          .text(`${sign}${Math.abs(me.värde).toFixed(1).replace(".", ",")}`);
+      }
+    });
+  }
+
+  // Rita initialt med senaste perioden
+  drawStrips(activePeriod);
+
+  container.append("div").attr("class", "graf-caption").text("Källa: SCB");
+  el.node().appendChild(container.node());
+}
+
+// ============ RENDERARE: ÅLDERSGRUPPER ÖVER TID ============
+
+function renderAldersgrupper(el_, kod, ctx) {
+  const k = namnFrånKod(kod, ctx);
+  const raw = (ctx.befData || [])
+    .filter(d => d.kod === kod && d.bef_0_19 != null)
+    .sort((a, b) => a.ar - b.ar)
+    .map(d => {
+      const tot = (d.bef_0_19 || 0) + (d.bef_20_64 || 0) + (d.bef_65_plus || 0);
+      return {
+        ...d,
+        pct_0_19: tot > 0 ? Math.round(d.bef_0_19 / tot * 1000) / 10 : 0,
+        pct_20_64: tot > 0 ? Math.round(d.bef_20_64 / tot * 1000) / 10 : 0,
+        pct_65_plus: tot > 0 ? Math.round(d.bef_65_plus / tot * 1000) / 10 : 0
+      };
+    });
+
+  renderMultiLine(el_, {
+    title: "Åldersstruktur",
+    subtitle: `Andel av befolkningen per åldersgrupp (procent), ${k}, ${raw.length ? raw[0].ar : ""}\u2013${raw.length ? raw[raw.length - 1].ar : ""}`,
+    caption: "Källa: SCB",
+    xKey: "ar",
+    raw,
+    series: [
+      { key: "pct_0_19",    label: "0\u201319 år",  shortLabel: "0\u201319",  color: "#2196F3", bold: false },
+      { key: "pct_20_64",   label: "20\u201364 år", shortLabel: "20\u201364", color: "#888888", bold: false },
+      { key: "pct_65_plus", label: "65+ år",         shortLabel: "65+",        color: "#FF7043", bold: false }
+    ]
+  });
+}
+
+// ============ RENDERARE: DEMOGRAFISK FÖRSÖRJNINGSKVOT ============
+
+function renderForsorjningskvot(el_, kod, ctx) {
+  const el = d3.select(el_);
+  el.selectAll("*").remove();
+  if (!ctx.befData || !ctx.regMeta) return;
+
+  const k = namnFrånKod(kod, ctx);
+  const meMeta = ctx.regMeta?.find(r => r.kod === kod);
+  const isLan = meMeta && meMeta.typ === "lan";
+
+  // Peer-koder (bakgrundslinjer)
+  let peerKods;
+  if (isLan) {
+    peerKods = ctx.regMeta.filter(r => r.typ === "lan").map(r => r.kod);
+  } else {
+    const parentLan = meMeta ? meMeta.lan : "Halland";
+    peerKods = ctx.regMeta
+      .filter(r => r.typ === "kommun" && r.lan === parentLan)
+      .map(r => r.kod);
+  }
+
+  // Highlight-koder: vald region, föräldralän (om kommun), Riket
+  const parentLanKod = isLan
+    ? null
+    : ctx.regMeta.find(r => r.typ === "lan" && r.region === meMeta?.lan)?.kod;
+  const highlightKods = [kod];
+  if (parentLanKod) highlightKods.push(parentLanKod);
+  highlightKods.push("00");
+
+  const allKods = new Set([...peerKods, ...highlightKods]);
+
+  // Filtrera data med åldersuppdelning
+  const rawAll = ctx.befData.filter(d => allKods.has(d.kod) && d.bef_0_19 != null && d.bef_20_64 > 0);
+  const grouped = d3.group(rawAll, d => d.kod);
+
+  // Kvottyper
+  const kvotTyper = [
+    { key: "total",  label: "Total",      calc: d => (d.bef_0_19 + d.bef_65_plus) / d.bef_20_64 * 100 },
+    { key: "yngre",  label: "Från yngre", calc: d => d.bef_0_19 / d.bef_20_64 * 100 },
+    { key: "aldre",  label: "Från äldre", calc: d => d.bef_65_plus / d.bef_20_64 * 100 }
+  ];
+
+  // Beräkna serier per kvottyp
+  function beraknaSerier(kvotIdx) {
+    const kvot = kvotTyper[kvotIdx];
+    const serier = new Map();
+    for (const [kodVal, rows] of grouped) {
+      const sorted = [...rows].sort((a, b) => a.ar - b.ar);
+      serier.set(kodVal, sorted.map(d => ({
+        år: d.ar,
+        värde: Math.round(kvot.calc(d) * 10) / 10
+      })));
+    }
+    return serier;
+  }
+
+  // Rankings per år (högst kvot = rank 1)
+  function beraknaRankings(serier, peerPool) {
+    const rankings = new Map();
+    const yearSet = new Set();
+    for (const [, rows] of serier) rows.forEach(d => yearSet.add(d.år));
+    for (const år of yearSet) {
+      const entries = [];
+      for (const pKod of peerPool) {
+        const s = serier.get(pKod);
+        if (!s) continue;
+        const pt = s.find(d => d.år === år);
+        if (pt) entries.push({ kod: pKod, värde: pt.värde });
+      }
+      entries.sort((a, b) => b.värde - a.värde);
+      const rm = new Map();
+      entries.forEach((d, i) => rm.set(d.kod, { rank: i + 1, total: entries.length }));
+      rankings.set(år, rm);
+    }
+    return rankings;
+  }
+
+  // --- Dimensioner ---
+  const autoWidth = 700;
+  const height = 420;
+  const margin = { top: 16, right: 95, bottom: 32, left: 52 };
+  const innerW = autoWidth - margin.left - margin.right;
+  const innerH = height - margin.top - margin.bottom;
+
+  // Container
+  const container = d3.create("div")
+    .attr("class", "graf-container")
+    .style("position", "relative");
+
+  const header = container.append("div").attr("class", "graf-header");
+  header.append("div").attr("class", "graf-title")
+    .text("Demografisk försörjningskvot");
+  const subtitleEl = header.append("div").attr("class", "graf-subtitle");
+
+  function updateSubtitle(kvotIdx) {
+    const kvot = kvotTyper[kvotIdx];
+    const peerLabel = isLan ? "alla län" : `kommuner i ${meMeta?.lan || "länet"}`;
+    subtitleEl.text(`${kvot.label} försörjningskvot, ${peerLabel}`);
+  }
+
+  // Toggle-knappar
+  const filterBar = container.append("div")
+    .style("display", "flex").style("gap", "6px")
+    .style("justify-content", "center").style("margin", "10px 0 4px");
+
+  let activeKvot = 0;
+
+  const buttons = kvotTyper.map((kvot, ki) => {
+    const btn = filterBar.append("button")
+      .text(kvot.label)
+      .style("font-family", "'IBM Plex Sans', sans-serif")
+      .style("font-size", "12px")
+      .style("font-weight", "600")
+      .style("padding", "5px 14px")
+      .style("border-radius", "20px")
+      .style("border", "1.5px solid")
+      .style("cursor", "pointer")
+      .style("transition", "all 0.2s ease")
+      .on("click", () => {
+        activeKvot = ki;
+        updateButtons();
+        updateSubtitle(ki);
+        drawChart(ki);
+      });
+    return btn;
+  });
+
+  function updateButtons() {
+    buttons.forEach((btn, i) => {
+      const active = i === activeKvot;
+      btn
+        .style("background", active ? "#1a1a2e" : "transparent")
+        .style("color", active ? "#fff" : "#666")
+        .style("border-color", active ? "#1a1a2e" : "#ccc");
+    });
+  }
+  updateButtons();
+  updateSubtitle(0);
+
+  const valueDisplay = container.append("div")
+    .attr("class", "graf-value-display")
+    .style("min-height", "20px")
+    .html("<span style='opacity:0.35'>Peka för värden</span>");
+
+  const svgContainer = container.append("div").attr("class", "graf-svg-container");
+  const svg = svgContainer.append("svg")
+    .attr("viewBox", `0 0 ${autoWidth} ${height}`)
+    .attr("preserveAspectRatio", "xMidYMid meet")
+    .attr("class", "graf-svg");
+
+  const gMain = svg.append("g")
+    .attr("transform", `translate(${margin.left},${margin.top})`);
+
+  // Gemensam x-skala
+  const meSeries = rawAll.filter(d => d.kod === kod).sort((a, b) => a.ar - b.ar);
+  const years = meSeries.map(d => d.ar);
+  const xScale = d3.scaleLinear()
+    .domain(d3.extent(years))
+    .range([0, innerW]);
+
+  // Y-skala (uppdateras vid toggle)
+  let yScale = d3.scaleLinear().range([innerH, 0]);
+
+  const lineFn = d3.line()
+    .x(d => xScale(d.år))
+    .y(d => yScale(d.värde))
+    .curve(d3.curveMonotoneX);
+
+  // Grupper för dynamiskt innehåll
+  const gridG = gMain.append("g").attr("class", "fk-grid");
+  const peerG = gMain.append("g").attr("class", "fk-peers");
+  const hlG   = gMain.append("g").attr("class", "fk-highlights");
+  const dotG  = gMain.append("g").attr("class", "fk-dots");
+  const labelG = gMain.append("g").attr("class", "fk-labels");
+  const yAxisG = gMain.append("g").attr("class", "fk-yaxis");
+
+  // X-axel (statisk)
+  gMain.append("g")
+    .attr("transform", `translate(0,${innerH})`)
+    .call(d3.axisBottom(xScale).ticks(8).tickFormat(d3.format("d")))
+    .call(ax => ax.select(".domain").remove())
+    .call(ax => ax.selectAll(".tick line").remove())
+    .call(ax => ax.selectAll(".tick text")
+      .attr("fill", "#666").attr("font-size", "12px")
+      .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+  // Hover-element
+  const hoverLine = gMain.append("line")
+    .attr("y1", 0).attr("y2", innerH)
+    .attr("stroke", "#bbb").attr("stroke-width", 1)
+    .attr("stroke-dasharray", "4,3")
+    .style("opacity", 0).style("pointer-events", "none");
+
+  const hoverDot = gMain.append("circle")
+    .attr("r", 5).attr("fill", "#00664D")
+    .attr("stroke", "#fff").attr("stroke-width", 2)
+    .style("opacity", 0).style("pointer-events", "none");
+
+  // Overlay för hover
+  const overlay = svg.append("rect")
+    .attr("x", margin.left).attr("y", margin.top)
+    .attr("width", innerW).attr("height", innerH)
+    .attr("fill", "transparent");
+
+  // State för hover
+  let currentSerier = null;
+  let currentRankings = null;
+
+  function drawChart(kvotIdx, animate = true) {
+    const serier = beraknaSerier(kvotIdx);
+    const rankings = beraknaRankings(serier, peerKods);
+    currentSerier = serier;
+    currentRankings = rankings;
+
+    // Y-domän från alla serier
+    let allVals = [];
+    for (const s of serier.values()) allVals.push(...s.map(d => d.värde));
+    const yMin = (d3.min(allVals) ?? 0) - 5;
+    const yMax = (d3.max(allVals) ?? 100) + 5;
+    yScale.domain([yMin, yMax]);
+
+    // Grid
+    gridG.selectAll("*").remove();
+    gridG.selectAll("line")
+      .data(yScale.ticks(6))
+      .join("line")
+      .attr("x1", 0).attr("x2", innerW)
+      .attr("y1", d => yScale(d)).attr("y2", d => yScale(d))
+      .attr("stroke", "#ebebeb").attr("stroke-width", 0.75)
+      .attr("stroke-dasharray", "4,4");
+
+    // Y-axel
+    yAxisG.selectAll("*").remove();
+    yAxisG.call(d3.axisLeft(yScale).ticks(6).tickFormat(d => d.toLocaleString("sv-SE")))
+      .call(ax => ax.select(".domain").remove())
+      .call(ax => ax.selectAll(".tick line").remove())
+      .call(ax => ax.selectAll(".tick text")
+        .attr("fill", "#666").attr("font-size", "11px")
+        .attr("font-family", "'IBM Plex Sans', sans-serif"));
+
+    // Bakgrundslinjer (peers exkl. highlight)
+    const peerPaths = [];
+    for (const pKod of peerKods) {
+      if (highlightKods.includes(pKod)) continue;
+      const serie = serier.get(pKod);
+      if (!serie || serie.length < 2) continue;
+      peerPaths.push(serie);
+    }
+
+    const peerSel = peerG.selectAll("path").data(peerPaths);
+    peerSel.join(
+      enter => enter.append("path")
+        .attr("d", lineFn)
+        .attr("fill", "none")
+        .attr("stroke", "#aaa").attr("stroke-width", 1.2).attr("opacity", 0.2),
+      update => update
+        .transition().duration(animate ? 600 : 0)
+        .attr("d", lineFn),
+      exit => exit.remove()
+    );
+
+    // Highlight-linjer
+    const hlDefs = [];
+    const riketSerie = serier.get("00");
+    if (riketSerie) hlDefs.push({ serie: riketSerie, color: "#7a8b99", width: 1.8, label: "Riket" });
+    if (parentLanKod) {
+      const lanSerie = serier.get(parentLanKod);
+      if (lanSerie) hlDefs.push({ serie: lanSerie, color: "#004990", width: 2, label: meMeta?.lan || "Län" });
+    }
+    const meSerie = serier.get(kod);
+    if (meSerie) hlDefs.push({ serie: meSerie, color: "#00664D", width: 2.5, label: k });
+
+    const hlSel = hlG.selectAll("path").data(hlDefs, (d, i) => i);
+    hlSel.join(
+      enter => {
+        const p = enter.append("path")
+          .attr("d", d => lineFn(d.serie))
+          .attr("fill", "none")
+          .attr("stroke", d => d.color)
+          .attr("stroke-width", d => d.width)
+          .attr("opacity", d => d.label === k ? 1 : 0.85);
+        if (animate) {
+          p.each(function() {
+            const path = d3.select(this);
+            const len = this.getTotalLength();
+            path
+              .attr("stroke-dasharray", `${len} ${len}`)
+              .attr("stroke-dashoffset", len)
+              .transition().duration(1500).ease(d3.easeCubicInOut)
+              .attr("stroke-dashoffset", 0)
+              .on("end", function() { d3.select(this).attr("stroke-dasharray", null); });
+          });
+        }
+        return p;
+      },
+      update => update
+        .transition().duration(600)
+        .attr("d", d => lineFn(d.serie)),
+      exit => exit.remove()
+    );
+
+    // Ändpunkter + etiketter
+    const lastPt = s => s?.[s.length - 1];
+    const endDots = hlDefs.map(h => ({ ...lastPt(h.serie), color: h.color, r: h.label === k ? 4.5 : 3.5 }));
+
+    const dotSel = dotG.selectAll("circle").data(endDots);
+    dotSel.join(
+      enter => enter.append("circle")
+        .attr("cx", d => xScale(d.år)).attr("cy", d => yScale(d.värde))
+        .attr("r", d => d.r)
+        .attr("fill", d => d.color)
+        .attr("stroke", "#fff").attr("stroke-width", 1.5)
+        .attr("opacity", animate ? 0 : 1)
+        .call(e => animate && e.transition().delay(1400).duration(300).attr("opacity", 1)),
+      update => update
+        .transition().duration(600)
+        .attr("cx", d => xScale(d.år)).attr("cy", d => yScale(d.värde))
+        .attr("opacity", 1),
+      exit => exit.remove()
+    );
+
+    // Etiketter
+    const labelDefs = hlDefs.map(h => {
+      const lp = lastPt(h.serie);
+      return { y: yScale(lp.värde), text: h.label, color: h.color, bold: h.label === k };
+    });
+    labelDefs.sort((a, b) => a.y - b.y);
+    for (let i = 1; i < labelDefs.length; i++) {
+      if (labelDefs[i].y - labelDefs[i - 1].y < 14)
+        labelDefs[i].y = labelDefs[i - 1].y + 14;
+    }
+    labelG.selectAll("*").remove();
+    for (const lb of labelDefs) {
+      labelG.append("text")
+        .attr("x", innerW + 8).attr("y", lb.y).attr("dy", "0.35em")
+        .attr("fill", lb.color)
+        .attr("font-size", "11px")
+        .attr("font-family", "'IBM Plex Sans', sans-serif")
+        .attr("font-weight", lb.bold ? 600 : 400)
+        .text(lb.text)
+        .attr("opacity", animate ? 0 : 1)
+        .call(e => animate && e.transition().delay(1200).duration(300).attr("opacity", 1));
+    }
+  }
+
+  // Hover
+  overlay
+    .on("mousemove", function(event) {
+      if (!currentSerier) return;
+      const [mx] = d3.pointer(event);
+      const xVal = xScale.invert(mx - margin.left);
+      const yearArr = years;
+      const idx = d3.bisector(d => d).left(yearArr, xVal, 1);
+      const y0 = yearArr[idx - 1];
+      const y1 = yearArr[idx];
+      if (y0 === undefined) return;
+      const snapYear = (!y1 || xVal - y0 < y1 - xVal) ? y0 : y1;
+      const cx = xScale(snapYear);
+
+      hoverLine.attr("x1", cx).attr("x2", cx).style("opacity", 1);
+
+      const meSerie = currentSerier.get(kod);
+      const pt = meSerie?.find(s => s.år === snapYear);
+      if (pt) {
+        hoverDot.attr("cx", cx).attr("cy", yScale(pt.värde)).style("opacity", 1);
+      } else {
+        hoverDot.style("opacity", 0);
+      }
+
+      const myRank = currentRankings.get(snapYear)?.get(kod);
+      const sep = `<span style="opacity:0.2;margin:0 6px">│</span>`;
+      let display = `<b>${k}</b>`;
+      if (pt) {
+        display += sep + `<span style="color:#00664D;font-weight:600">${pt.värde.toFixed(1).replace(".", ",")}</span>`;
+        if (myRank) display += `<span style="opacity:0.5;margin-left:4px">${myRank.rank} av ${myRank.total}</span>`;
+      }
+      display += sep + `<span style="opacity:0.5">${snapYear}</span>`;
+      valueDisplay.html(display);
+    })
+    .on("mouseleave", () => {
+      hoverLine.style("opacity", 0);
+      hoverDot.style("opacity", 0);
+      valueDisplay.html("<span style='opacity:0.35'>Peka för värden</span>");
+    });
+
+  // Initial ritning
+  drawChart(0, true);
+
+  container.append("div").attr("class", "graf-caption").text("Källa: SCB");
+  el.node().appendChild(container.node());
+}
+
+// ============ KAPITELBYGGARE ============
+
+export function buildDemografi(kod, ctx) {
+  const k = namnFrånKod(kod, ctx);
+  const me = ctx.befKontext?.find(d => d.kod === kod);
+  const riket = ctx.befKontext?.find(d => d.typ === "riket");
+  const isLan = me?.typ === "lan";
+  const parentKod = länKod(kod);
+  const parentLan = me?.lan;
+  const lanData = parentKod ? ctx.befKontext?.find(d => d.kod === parentKod) : null;
+  const growth = me ? me.tillvaxt_1999 : 0;
+  const riketGrowth = riket ? riket.tillvaxt_1999 : 0;
+  const lanGrowth = lanData ? lanData.tillvaxt_1999 : 0;
+
+  // Befolkningsdata
+  const popFmt = me ? fmt(me.bef) : "\u2014";
+  const absChange = me && me.bef_1999 ? me.bef - me.bef_1999 : 0;
+  const senAr = ctx.befData ? Math.max(...ctx.befData.filter(d => d.kod === kod).map(d => d.ar)) : 2025;
+  const avgPerYear = absChange ? Math.round(absChange / (senAr - 1999)) : 0;
+  const absLast = me && me.bef_foreg ? me.bef - me.bef_foreg : 0;
+  const skr = SKR_GRUPP[k] || null;
+
+  // Peers och ranking
+  const peers = isLan
+    ? ctx.befKontext.filter(d => d.typ === "lan")
+    : ctx.befKontext.filter(d => d.typ === "kommun");
+  const peersSorted = [...peers].sort((a, b) => a.bef - b.bef);
+  const peerMid = Math.floor(peersSorted.length / 2);
+  const medianPeer = peersSorted[peerMid];
+  const smallest = peersSorted[0];
+  const largest = peersSorted[peersSorted.length - 1];
+  const totPeers = peers.length;
+  const rank = me ? (isLan ? me.rank_lan : me.rank_alla) : 0;
+  const peerTyp = isLan ? "län" : "kommuner";
+
+  // --- Kap 0: Folkmängd (beeswarm) ---
+  let beeNarr;
+  if (isLan) {
+    const pos = rank <= 7 ? "den övre tredjedelen"
+      : rank <= 14 ? "mitten" : "den nedre tredjedelen";
+    beeNarr = `<p>${k} har ${popFmt}\u00a0invånare och är det ${ordinalSv(rank)} största av Sveriges ${totPeers}\u00a0län \u2014 det placerar regionen i ${pos}. Skillnaderna i storlek mellan länen är stora: ${smallest.region} har ${fmt(smallest.bef)}\u00a0invånare, ${largest.region} har ${fmt(largest.bef)}.</p>`
+      + `<p>Bakom regionens sammantagna folkmängd döljer sig ett varierat landskap. I norr gränsar Kungsbacka till Göteborgs arbetsmarknadsregion, medan Halmstad fungerar som regionens egen större stad. Vid kusten ligger Varberg och Falkenberg, och längst in i landet Hylte med sin mer fristående arbetsmarknad.</p>`;
+  } else {
+    const skrDesc = skr ? skrKontext(skr.kod) : null;
+    const rankILan = me?.rank_ilan;
+    const antalILan = me?.antal_ilan;
+
+    let p1 = `<p>${k} har ${popFmt}\u00a0invånare`;
+    if (skrDesc) p1 += ` och klassas i SKR:s kommungruppsindelning som ${skrDesc}`;
+    p1 += `.`;
+    if (rankILan && antalILan && parentLan) {
+      p1 += ` I ${parentLan} är det den ${ordinalSv(rankILan)} största av ${antalILan}\u00a0kommuner.`;
+    }
+    p1 += `</p>`;
+
+    let p2 = `<p>Bland landets ${fmt(totPeers)}\u00a0kommuner hamnar ${k} på ${ordinalSv(rank)} plats. Spridningen i storlek är påfallande: den minsta kommunen, ${smallest.region}, har ${fmt(smallest.bef)}\u00a0invånare medan den största, ${largest.region}, har ${fmt(largest.bef)}. `;
+    if (me.bef > medianPeer.bef * 1.3) {
+      const ratio = Math.round(me.bef / medianPeer.bef);
+      p2 += `Mediankommunen har omkring ${fmt(medianPeer.bef)}\u00a0invånare, vilket innebär att ${k} är ungefär ${ratio}\u00a0gånger så stor.`;
+    } else if (me.bef < medianPeer.bef * 0.8) {
+      p2 += `Mediankommunen har ${fmt(medianPeer.bef)}\u00a0invånare, så ${k} är något mindre än den typiska kommunen.`;
+    } else {
+      p2 += `Det placerar ${k} nära mediankommunen, som har ${fmt(medianPeer.bef)}\u00a0invånare.`;
+    }
+    p2 += `</p>`;
+    beeNarr = p1 + p2;
+  }
+
+  // --- Kap 1: Befolkningsförändring per år ---
+  let changeNarr;
+  const bef1999 = me?.bef_1999 ? fmt(me.bef_1999) : "?";
+  const growingOverall = absChange > 0;
+  const growingRecently = absLast > 0;
+
+  // Beräkna antal år med positiv/negativ förändring
+  const rawSeries = ctx.befData?.filter(d => d.kod === kod && d.ar >= 1999).sort((a, b) => a.ar - b.ar) || [];
+  let posYears = 0, negYears = 0, maxChange = 0, minChange = 0, maxChangeYear = 0, minChangeYear = 0;
+  for (let i = 1; i < rawSeries.length; i++) {
+    const diff = rawSeries[i].befolkning - rawSeries[i - 1].befolkning;
+    if (diff > 0) posYears++;
+    else if (diff < 0) negYears++;
+    if (diff > maxChange) { maxChange = diff; maxChangeYear = rawSeries[i].ar; }
+    if (diff < minChange) { minChange = diff; minChangeYear = rawSeries[i].ar; }
+  }
+  const totYears = rawSeries.length > 1 ? rawSeries.length - 1 : 1;
+
+  if (isLan) {
+    changeNarr = `<p>Grafen visar hur ${k}s befolkning har förändrats år för år sedan 2000. Gröna fält markerar år med befolkningstillväxt, röda fält år med minskning.`;
+    changeNarr += ` Under perioden har ${k} haft befolkningstillväxt ${posYears} av ${totYears}\u00a0år.`;
+    if (maxChange > 0) changeNarr += ` Den starkaste tillväxten skedde ${maxChangeYear}, med +${fmt(maxChange)}\u00a0invånare.`;
+    changeNarr += `</p>`;
+    changeNarr += `<p>Det senaste året ${growingRecently ? `tillkom ${fmt(absLast)}\u00a0invånare` : absLast === 0 ? "var befolkningen oförändrad" : `minskade befolkningen med ${fmt(Math.abs(absLast))}\u00a0invånare`}`;
+    changeNarr += `, i genomsnitt har det tillkommit ${fmt(Math.abs(avgPerYear))}\u00a0invånare per år sedan 2000.</p>`;
+  } else {
+    changeNarr = `<p>Grafen visar ${k}s årliga befolkningsförändring i faktiska tal. Gröna fält markerar år då kommunen växte, röda fält år med befolkningsminskning.`;
+    changeNarr += ` Av de ${totYears}\u00a0åren sedan 2000 har ${k} haft positiv tillväxt ${posYears}\u00a0år`;
+    if (negYears > 0) changeNarr += ` och negativ ${negYears}\u00a0år`;
+    changeNarr += `.`;
+    if (maxChange > 0) changeNarr += ` Den starkaste ökningen skedde ${maxChangeYear} (+${fmt(maxChange)}).`;
+    if (minChange < 0) changeNarr += ` Den största minskningen skedde ${minChangeYear} (\u2212${fmt(Math.abs(minChange))}).`;
+    changeNarr += `</p>`;
+    changeNarr += `<p>Det senaste året ${growingRecently ? `ökade befolkningen med ${fmt(absLast)}\u00a0invånare` : absLast === 0 ? "var befolkningen oförändrad" : `minskade befolkningen med ${fmt(Math.abs(absLast))}\u00a0invånare`}. I genomsnitt har det ${avgPerYear >= 0 ? "tillkommit" : "försvunnit"} ${fmt(Math.abs(avgPerYear))}\u00a0invånare per år sedan 2000.</p>`;
+  }
+
+  // --- Kap 2: Tillväxt i jämförelse (index) ---
+  let indexNarr;
+  const absPct = Math.abs(growth);
+  if (isLan) {
+    const jmf = growth > riketGrowth + 2 ? "klart snabbare än riket"
+      : growth < riketGrowth - 2 ? "långsammare än riket"
+      : "i linje med riksgenomsnittet";
+    indexNarr = `<p>Sedan 2000 har ${k}s befolkning ${growth >= 0 ? "vuxit" : "minskat"} med ${absPct.toLocaleString("sv-SE")}\u00a0procent \u2014 ${jmf}, som har vuxit med ${riketGrowth.toLocaleString("sv-SE")}\u00a0procent under samma period. Grafen ställer tillväxttakten mot övriga län, indexerat till 1999\u00a0=\u00a0100.</p>`;
+  } else {
+    const vsLan = growth > lanGrowth + 5
+      ? `snabbare än ${parentLan} som helhet (${lanGrowth.toLocaleString("sv-SE")}\u00a0procent)`
+      : growth < lanGrowth - 5
+      ? `långsammare än ${parentLan} (${lanGrowth.toLocaleString("sv-SE")}\u00a0procent)`
+      : `i ungefär samma takt som ${parentLan} (${lanGrowth.toLocaleString("sv-SE")}\u00a0procent)`;
+    indexNarr = `<p>Sedan 2000 har ${k} ${growth >= 0 ? "vuxit" : "minskat"} med ${absPct.toLocaleString("sv-SE")}\u00a0procent \u2014 ${vsLan}. Riksgenomsnittet under samma period ligger på ${riketGrowth.toLocaleString("sv-SE")}\u00a0procent. Grafen ställer ${k} mot övriga kommuner i ${parentLan}, indexerat till 1999\u00a0=\u00a0100.</p>`;
+  }
+
+  // --- Beräkningar för bigNumber/bigCtx ---
+  // Kap 0: Andel av regionens befolkning
+  const parentBef = isLan ? riket?.bef : lanData?.bef;
+  const andel = me && parentBef
+    ? Math.round(me.bef / parentBef * 1000) / 10
+    : 0;
+  const andelLabel = isLan ? "av rikets invånare" : `av ${parentLan || "länets"} invånare`;
+
+  // Kap 2: Tillväxt senaste året + årligt genomsnitt
+  const tillvaxt1ar = me ? me.tillvaxt_1ar : 0;
+  const nPeriod = senAr - 1999;
+  const avgTillvaxt = me ? Math.round(me.tillvaxt_1999 / nPeriod * 10) / 10 : 0;
+  const fmtPct = n => {
+    const sign = n >= 0 ? "+" : "\u2212";
+    return sign + Math.abs(n).toFixed(1).replace(".", ",") + "\u00a0%";
+  };
+
+  const nettoFmt = n => (n >= 0 ? "+" : "\u2212") + fmt(Math.abs(n));
+
+  // --- Komponentdata (alla komponenter från samma källa) ---
+  const kompSeries = ctx.befData
+    ? ctx.befData.filter(d => d.kod === kod && d.fodelsenetto != null).sort((a, b) => a.ar - b.ar)
+    : [];
+  const senKomp = kompSeries.length ? kompSeries[kompSeries.length - 1] : null;
+  const kompAr = senKomp ? senKomp.ar : 2025;
+
+  // Födelsenetto
+  const senFodelsenetto = senKomp ? (senKomp.fodelsenetto || 0) : 0;
+  const senFodda = senKomp ? (senKomp.fodda || 0) : 0;
+  const senDoda = senKomp ? (senKomp.doda || 0) : 0;
+
+  // Inrikes flyttnetto
+  const senInrikesNetto = senKomp ? (senKomp.inrikes_netto || 0) : 0;
+  const senInrikesIn = senKomp ? (senKomp.inrikes_in || 0) : 0;
+  const senInrikesUt = senKomp ? (senKomp.inrikes_ut || 0) : 0;
+
+  // Utrikes flyttnetto
+  const senUtrikesNetto = senKomp ? (senKomp.utrikes_netto || 0) : 0;
+  const senInvandring = senKomp ? (senKomp.invandring || 0) : 0;
+  const senUtvandring = senKomp ? (senKomp.utvandring || 0) : 0;
+
+  // Total folkökning (summan av tre nettona)
+  const totalFolkokning = senFodelsenetto + senInrikesNetto + senUtrikesNetto;
+
+  // Genomsnitt komponentnetto
+  const snittFodelse = kompSeries.length
+    ? Math.round(kompSeries.reduce((s, d) => s + (d.fodelsenetto || 0), 0) / kompSeries.length)
+    : 0;
+  const snittInrikes = kompSeries.length
+    ? Math.round(kompSeries.reduce((s, d) => s + (d.inrikes_netto || 0), 0) / kompSeries.length)
+    : 0;
+  const snittUtrikes = kompSeries.length
+    ? Math.round(kompSeries.reduce((s, d) => s + (d.utrikes_netto || 0), 0) / kompSeries.length)
+    : 0;
+
+  const positivFodelse = kompSeries.filter(d => (d.fodelsenetto || 0) > 0).length;
+  const positivInrikes = kompSeries.filter(d => (d.inrikes_netto || 0) > 0).length;
+  const positivUtrikes = kompSeries.filter(d => (d.utrikes_netto || 0) > 0).length;
+  const kompTotAr = kompSeries.length || 1;
+
+  // --- Kap 4: Komponenter (översikt) ---
+  let kompNarr;
+  const dominantKomp = Math.abs(senFodelsenetto) >= Math.abs(senUtrikesNetto) && Math.abs(senFodelsenetto) >= Math.abs(senInrikesNetto)
+    ? "födelsenettot"
+    : Math.abs(senUtrikesNetto) >= Math.abs(senInrikesNetto)
+    ? "det utrikes flyttnettot"
+    : "det inrikes flyttnettot";
+
+  if (isLan) {
+    kompNarr = `<p>Befolkningsförändringen kan delas upp i tre komponenter: födelsenetto (födda minus döda), inrikes flyttnetto och utrikes flyttnetto. ${kompAr} uppgick den totala folkökningen i ${k} till ${nettoFmt(totalFolkokning)}\u00a0personer, varav födelsenettot stod för ${nettoFmt(senFodelsenetto)}, det inrikes flyttnettot för ${nettoFmt(senInrikesNetto)} och det utrikes flyttnettot för ${nettoFmt(senUtrikesNetto)}.</p>`;
+    kompNarr += `<p>I absoluta tal var ${dominantKomp} den största enskilda komponenten ${kompAr}. Grafen visar hur de tre komponenterna samverkat över tid \u2014 den streckade linjen visar den totala folkökningen.</p>`;
+  } else {
+    kompNarr = `<p>Befolkningsutvecklingen i ${k} kan brytas ner i tre delar: födelsenetto, inrikes och utrikes flyttnetto. ${kompAr} summerade de tre komponenterna till ${nettoFmt(totalFolkokning)}\u00a0invånare. Födelsenettot bidrog med ${nettoFmt(senFodelsenetto)}, det inrikes flyttnettot med ${nettoFmt(senInrikesNetto)} och det utrikes flyttnettot med ${nettoFmt(senUtrikesNetto)}.</p>`;
+    kompNarr += `<p>Mönstret varierar mellan år \u2014 grafen visar hur de tre komponenterna samverkat sedan ${kompSeries.length ? kompSeries[0].ar : 2000}. Den streckade linjen visar den sammanlagda folkökningen.</p>`;
+  }
+
+  // --- Kap 5: Födelsenetto ---
+  let fodelseNarr;
+  if (isLan) {
+    fodelseNarr = `<p>Födelsenettot \u2014 födda minus döda \u2014 visar den naturliga befolkningstillväxten. ${kompAr} föddes ${fmt(senFodda)}\u00a0barn i ${k} medan ${fmt(senDoda)}\u00a0personer avled, vilket gav ett födelsenetto på ${nettoFmt(senFodelsenetto)}\u00a0personer.</p>`;
+    fodelseNarr += `<p>Under perioden sedan ${kompSeries.length ? kompSeries[0].ar : 2000} har ${k} haft ett positivt födelsenetto ${positivFodelse} av ${kompTotAr}\u00a0år, med ett genomsnitt på ${nettoFmt(snittFodelse)}\u00a0personer per år. Grafen ställer utvecklingen mot övriga län och Riket.</p>`;
+  } else {
+    fodelseNarr = `<p>Födelsenettot visar skillnaden mellan antalet födda och döda \u2014 den naturliga befolkningstillväxten. I ${k} föddes ${fmt(senFodda)}\u00a0barn ${kompAr} medan ${fmt(senDoda)}\u00a0personer avled, ett födelsenetto på ${nettoFmt(senFodelsenetto)}.</p>`;
+    fodelseNarr += `<p>Sett över hela perioden har ${k} haft ett positivt födelsenetto ${positivFodelse} av ${kompTotAr}\u00a0år. I genomsnitt har nettot legat på ${nettoFmt(snittFodelse)}\u00a0per år. Grafen visar också hur det ser ut jämfört med övriga kommuner i ${parentLan || "länet"}.</p>`;
+  }
+
+  // --- Kap 6: Inrikes flyttnetto ---
+  let inrikesNarr;
+  if (isLan) {
+    inrikesNarr = `<p>Inrikes flyttnetto fångar hur många som flyttar till ${k} från andra delar av Sverige, minus de som flyttar därifrån. ${kompAr} flyttade ${fmt(senInrikesIn)}\u00a0personer till regionen medan ${fmt(senInrikesUt)} lämnade, ett netto på ${nettoFmt(senInrikesNetto)}\u00a0personer.</p>`;
+    inrikesNarr += `<p>Under perioden sedan ${kompSeries.length ? kompSeries[0].ar : 2000} har ${k} haft ett positivt inrikes flyttnetto ${positivInrikes} av ${kompTotAr}\u00a0år, i genomsnitt ${nettoFmt(snittInrikes)}\u00a0personer per år.</p>`;
+  } else {
+    const skrDesc2 = skr ? skrKontext(skr.kod) : null;
+    inrikesNarr = `<p>Det inrikes flyttnettot visar hur ${k} står sig i konkurrensen om invånare gentemot andra kommuner i Sverige. ${kompAr} flyttade ${fmt(senInrikesIn)}\u00a0personer till kommunen medan ${fmt(senInrikesUt)} lämnade, ett netto på ${nettoFmt(senInrikesNetto)}`;
+    if (skrDesc2) {
+      inrikesNarr += `. Som ${skrDesc2} påverkas flyttmönstret av närheten till arbetsmarknaden i regionen`;
+    }
+    inrikesNarr += `.</p>`;
+    inrikesNarr += `<p>Sett över perioden har ${k} haft ett positivt inrikes flyttnetto ${positivInrikes} av ${kompTotAr}\u00a0år, i genomsnitt ${nettoFmt(snittInrikes)}\u00a0per år.</p>`;
+  }
+
+  // --- Kap 7: Utrikes flyttnetto ---
+  let utrikesNarr;
+  if (isLan) {
+    utrikesNarr = `<p>Det utrikes flyttnettot \u2014 invandringar minus utvandringar \u2014 fångar ${k}s utbyte med omvärlden. ${kompAr} invandrade ${fmt(senInvandring)}\u00a0personer till ${k} medan ${fmt(senUtvandring)} utvandrade, ett netto på ${nettoFmt(senUtrikesNetto)}\u00a0personer.</p>`;
+    utrikesNarr += `<p>Under perioden sedan ${kompSeries.length ? kompSeries[0].ar : 2000} har ${k} haft ett positivt utrikes flyttnetto ${positivUtrikes} av ${kompTotAr}\u00a0år, i genomsnitt ${nettoFmt(snittUtrikes)}\u00a0personer per år. Grafen ställer utvecklingen mot övriga län.</p>`;
+  } else {
+    utrikesNarr = `<p>Det utrikes flyttnettot visar skillnaden mellan invandring och utvandring i ${k}. ${kompAr} invandrade ${fmt(senInvandring)}\u00a0personer medan ${fmt(senUtvandring)} utvandrade, ett netto på ${nettoFmt(senUtrikesNetto)}.</p>`;
+    utrikesNarr += `<p>Sett över perioden har ${k} haft ett positivt utrikes flyttnetto ${positivUtrikes} av ${kompTotAr}\u00a0år, i genomsnitt ${nettoFmt(snittUtrikes)}\u00a0per år. Grafen visar jämförelsen med övriga kommuner i ${parentLan || "länet"}.</p>`;
+  }
+
+  return [
+    // Kap 0: Folkmängd
+    {
+      key: "beeswarm", accentColor: "#00664D", eyebrow: "Demografi",
+      title: "Folkmängd",
+      bigNumber: popFmt,
+      bigCtx: `${andel.toFixed(1).replace(".", ",")} procent ${andelLabel}`,
+      narrative: beeNarr,
+      transition: "Men hur har det sett ut över tid?",
+      render: (el) => renderPopBeeswarm(el, kod, ctx)
+    },
+    // Kap 1: Förändring antal
+    {
+      key: "popchange", accentColor: "#00664D", eyebrow: "Demografi",
+      title: "Förändring antal invånare",
+      bigNumber: `<div class="big-number-row"><div><div class="big-number"><span class="${absLast >= 0 ? 'val-pos' : 'val-neg'}">${(absLast >= 0 ? "+" : "\u2212") + fmt(Math.abs(absLast))}</span></div><span class="big-number-label">invånare ${rawSeries.length ? rawSeries[rawSeries.length - 1].ar : 2025}</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="${absChange >= 0 ? 'val-pos' : 'val-neg'}">${(absChange >= 0 ? "+" : "\u2212") + fmt(Math.abs(absChange))}</span></div><span class="big-number-label">sedan 2000</span></div></div>`,
+      bigCtx: ``,
+      narrative: changeNarr,
+      transition: "Hur står sig den utvecklingen jämfört med andra?",
+      render: (el) => renderPopChange(el, kod, ctx)
+    },
+    // Kap 2: Tillväxt i jämförelse (index)
+    {
+      key: "popindex", accentColor: "#00664D", eyebrow: "Demografi",
+      title: "Förändring antal invånare (procent)",
+      bigNumber: `<div class="big-number-row"><div><div class="big-number"><span class="${tillvaxt1ar >= 0 ? 'val-pos' : 'val-neg'}">${fmtPct(tillvaxt1ar)}</span></div><span class="big-number-label">senaste \u00e5ret</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="${avgTillvaxt >= 0 ? 'val-pos' : 'val-neg'}">${fmtPct(avgTillvaxt)}</span></div><span class="big-number-label">per \u00e5r sedan 2000</span></div></div>`,
+      bigCtx: ``,
+      narrative: indexNarr,
+      renderContext: null,
+      transition: "Men vad driver befolkningsutvecklingen?",
+      render: (el) => renderPopIndex(el, kod, ctx)
+    },
+    // Kap 3: Komponenter (ny)
+    {
+      key: "komponenter", accentColor: "#00664D", eyebrow: "Demografi",
+      title: "Befolkningens komponenter",
+      bigNumber: `<div class="big-number-row"><div><div class="big-number"><span class="${senFodelsenetto >= 0 ? 'val-pos' : 'val-neg'}">${nettoFmt(senFodelsenetto)}</span></div><span class="big-number-label">födelsenetto</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="${senInrikesNetto >= 0 ? 'val-pos' : 'val-neg'}">${nettoFmt(senInrikesNetto)}</span></div><span class="big-number-label">inrikes flytt</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="${senUtrikesNetto >= 0 ? 'val-pos' : 'val-neg'}">${nettoFmt(senUtrikesNetto)}</span></div><span class="big-number-label">utrikes flytt</span></div></div>`,
+      bigCtx: `de tre komponenterna ${kompAr}`,
+      narrative: kompNarr,
+      transition: "Låt oss titta närmare på den naturliga befolkningstillväxten.",
+      render: (el) => renderKomponenter(el, kod, ctx)
+    },
+    // Kap 4: Födda och döda
+    {
+      key: "fodelsenetto", accentColor: "#00664D", eyebrow: "Demografi",
+      title: "Födda och döda",
+      bigNumber: `<div class="big-number-row"><div><div class="big-number"><span class="val-pos">${fmt(senFodda)}</span></div><span class="big-number-label">födda ${kompAr}</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="val-neg">${fmt(senDoda)}</span></div><span class="big-number-label">döda ${kompAr}</span></div></div>`,
+      bigCtx: ``,
+      narrative: fodelseNarr,
+      transition: "Hur ser det inrikes flyttmönstret ut?",
+      render: (el) => renderFodelsenetto(el, kod, ctx)
+    },
+    // Kap 5: Inrikes flyttningar
+    {
+      key: "flyttnetto", accentColor: "#00664D", eyebrow: "Demografi",
+      title: "Inrikes flyttningar",
+      bigNumber: `<div class="big-number-row"><div><div class="big-number"><span class="val-pos">${fmt(senInrikesIn)}</span></div><span class="big-number-label">inflyttade ${kompAr}</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="val-neg">${fmt(senInrikesUt)}</span></div><span class="big-number-label">utflyttade ${kompAr}</span></div></div>`,
+      bigCtx: ``,
+      narrative: inrikesNarr,
+      transition: "Slutligen: hur påverkar den internationella migrationen?",
+      render: (el) => renderInrikesNetto(el, kod, ctx)
+    },
+    // Kap 6: Utrikes flyttningar
+    {
+      key: "utrikes_netto", accentColor: "#00664D", eyebrow: "Demografi",
+      title: "Utrikes flyttningar",
+      bigNumber: `<div class="big-number-row"><div><div class="big-number"><span class="val-pos">${fmt(senInvandring)}</span></div><span class="big-number-label">invandrade ${kompAr}</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="val-neg">${fmt(senUtvandring)}</span></div><span class="big-number-label">utvandrade ${kompAr}</span></div></div>`,
+      bigCtx: ``,
+      narrative: utrikesNarr,
+      transition: "Hur står sig dessa siffror jämfört med resten av landet?",
+      render: (el) => renderUtrikesNetto(el, kod, ctx)
+    },
+    // Kap 7: Komponentjämförelse (facetterad beeswarm)
+    (() => {
+      const meBef = senKomp ? senKomp.befolkning : 1;
+      const per1k = v => Math.round(v / meBef * 10000) / 10;
+      const fmtPer1k = v => {
+        const sign = v >= 0 ? "+" : "\u2212";
+        return sign + Math.abs(v).toFixed(1).replace(".", ",");
+      };
+      const fodelPer1k = per1k(senFodelsenetto);
+      const inrikesPer1k = per1k(senInrikesNetto);
+      const utrikesPer1k = per1k(senUtrikesNetto);
+
+      let jmfNarr;
+      if (isLan) {
+        jmfNarr = `<p>Hur förhåller sig ${k}s komponenter till övriga län? Grafen ställer samtliga län bredvid varandra, omräknat per 1\u00a0000 invånare för att göra regionerna jämförbara oavsett storlek.</p>`;
+        jmfNarr += `<p>De tre kolumnerna visar genomsnittet per decennium: 2000\u201309, 2010\u201319 och 2020\u201324. Mönstren kan skilja sig påtagligt mellan perioderna \u2014 en region med starkt födelsenetto under 2000-talet kan ha haft en svagare utveckling det senaste decenniet.</p>`;
+      } else {
+        jmfNarr = `<p>Varje prick i grafen representerar en kommun, omräknat per 1\u00a0000 invånare. Det gör det möjligt att jämföra ${k} med landets övriga kommuner oavsett storleksskillnader.</p>`;
+        jmfNarr += `<p>De tre kolumnerna visar genomsnittet per decennium. ${k} hade under den senaste perioden ett födelsenetto på ${fmtPer1k(fodelPer1k)}, ett inrikes flyttnetto på ${fmtPer1k(inrikesPer1k)} och ett utrikes flyttnetto på ${fmtPer1k(utrikesPer1k)} per 1\u00a0000 invånare.</p>`;
+      }
+
+      return {
+        key: "komp_jamforelse", accentColor: "#00664D", eyebrow: "Demografi",
+        title: "Komponenter i jämförelse",
+        bigNumber: `<div class="big-number-row"><div><div class="big-number"><span class="${fodelPer1k >= 0 ? 'val-pos' : 'val-neg'}">${fmtPer1k(fodelPer1k)}</span></div><span class="big-number-label">födelse</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="${inrikesPer1k >= 0 ? 'val-pos' : 'val-neg'}">${fmtPer1k(inrikesPer1k)}</span></div><span class="big-number-label">inrikes</span></div><div class="big-number-sep"></div><div><div class="big-number"><span class="${utrikesPer1k >= 0 ? 'val-pos' : 'val-neg'}">${fmtPer1k(utrikesPer1k)}</span></div><span class="big-number-label">utrikes</span></div></div>`,
+        bigCtx: `per 1\u00a0000 invånare ${kompAr}`,
+        narrative: jmfNarr,
+        transition: "Ålder spelar en central roll \u2014 hur ser åldersstrukturen ut?",
+        render: (el) => renderKomponentJamforelse(el, kod, ctx)
+      };
+    })(),
+    // Kap 8: Åldersstruktur
+    (() => {
+      // Filtrera åldersdata för vald region
+      const alderSeries = (ctx.befData || [])
+        .filter(d => d.kod === kod && d.bef_0_19 != null)
+        .sort((a, b) => a.ar - b.ar);
+      const senAlder = alderSeries.length ? alderSeries[alderSeries.length - 1] : null;
+      const alderAr = senAlder ? senAlder.ar : senAr;
+      const totAlder = senAlder
+        ? (senAlder.bef_0_19 || 0) + (senAlder.bef_20_64 || 0) + (senAlder.bef_65_plus || 0)
+        : 0;
+      const pct019 = totAlder > 0
+        ? Math.round(senAlder.bef_0_19 / totAlder * 1000) / 10 : 0;
+      const pct2064 = totAlder > 0
+        ? Math.round(senAlder.bef_20_64 / totAlder * 1000) / 10 : 0;
+      const pct65 = totAlder > 0
+        ? Math.round(senAlder.bef_65_plus / totAlder * 1000) / 10 : 0;
+
+      // Jämför med rikets åldersfördelning
+      const riketAlder = (ctx.befData || [])
+        .filter(d => d.kod === "00" && d.bef_0_19 != null)
+        .sort((a, b) => a.ar - b.ar);
+      const riketSenAlder = riketAlder.length ? riketAlder[riketAlder.length - 1] : null;
+      const riketTot = riketSenAlder
+        ? (riketSenAlder.bef_0_19 || 0) + (riketSenAlder.bef_20_64 || 0) + (riketSenAlder.bef_65_plus || 0)
+        : 0;
+      const riketPct65 = riketTot > 0
+        ? Math.round(riketSenAlder.bef_65_plus / riketTot * 1000) / 10 : 0;
+      const riketPct019 = riketTot > 0
+        ? Math.round(riketSenAlder.bef_0_19 / riketTot * 1000) / 10 : 0;
+
+      // Trend: jämför första och sista årets andel 65+
+      const forstaAlder = alderSeries.length ? alderSeries[0] : null;
+      let trendBeskrivning = "";
+      if (forstaAlder && senAlder) {
+        const forstaTot = (forstaAlder.bef_0_19 || 0) + (forstaAlder.bef_20_64 || 0) + (forstaAlder.bef_65_plus || 0);
+        const forstaPct65 = forstaTot > 0
+          ? Math.round(forstaAlder.bef_65_plus / forstaTot * 1000) / 10 : 0;
+        const diff65 = Math.round((pct65 - forstaPct65) * 10) / 10;
+        if (diff65 > 1) {
+          trendBeskrivning = ` Sedan ${forstaAlder.ar} har andelen 65+ ökat med ${Math.abs(diff65).toFixed(1).replace(".", ",")} procentenheter, vilket innebär en tydlig åldrande trend.`;
+        } else if (diff65 < -1) {
+          trendBeskrivning = ` Sedan ${forstaAlder.ar} har andelen 65+ minskat med ${Math.abs(diff65).toFixed(1).replace(".", ",")} procentenheter.`;
+        } else {
+          trendBeskrivning = ` Sedan ${forstaAlder.ar} har åldersfördelningen varit relativt stabil.`;
+        }
+      }
+
+      const fmtPctSv = n => n.toFixed(1).replace(".", ",");
+
+      let alderNarr;
+      if (isLan) {
+        alderNarr = `<p>Befolkningens åldersstruktur avgör behovet av skolor, arbetsmarknad och äldreomsorg. I ${k} är ${fmtPctSv(pct019)}\u00a0procent i åldrarna 0\u201319, ${fmtPctSv(pct2064)}\u00a0procent i arbetsför ålder (20\u201364) och ${fmtPctSv(pct65)}\u00a0procent 65 år eller äldre.${trendBeskrivning}</p>`;
+        const jmfTxt = pct65 > riketPct65 + 1
+          ? `en högre andel äldre än rikets ${fmtPctSv(riketPct65)}\u00a0procent`
+          : pct65 < riketPct65 - 1
+          ? `en lägre andel äldre än rikets ${fmtPctSv(riketPct65)}\u00a0procent`
+          : `en andel äldre i linje med rikets ${fmtPctSv(riketPct65)}\u00a0procent`;
+        alderNarr += `<p>${k} har ${jmfTxt}. Grafen visar hur de tre åldersgruppernas andelar har förändrats över tid.</p>`;
+      } else {
+        alderNarr = `<p>Åldersfördelningen i ${k} visar att ${fmtPctSv(pct019)}\u00a0procent av invånarna är 0\u201319 år, ${fmtPctSv(pct2064)}\u00a0procent är i arbetsför ålder (20\u201364) och ${fmtPctSv(pct65)}\u00a0procent är 65 år eller äldre.${trendBeskrivning}</p>`;
+        const jmfTxt = pct65 > riketPct65 + 2
+          ? `en påtagligt äldre befolkning än riket (${fmtPctSv(riketPct65)}\u00a0procent)`
+          : pct65 < riketPct65 - 2
+          ? `en yngre befolkning än riket (${fmtPctSv(riketPct65)}\u00a0procent)`
+          : `en åldersfördelning nära riksgenomsnittet (${fmtPctSv(riketPct65)}\u00a0procent)`;
+        alderNarr += `<p>Jämfört med riket har ${k} ${jmfTxt}. Fördelningen mellan åldersgrupperna påverkar både kommunens skatteunderlag och behovet av välfärdstjänster.</p>`;
+      }
+
+      return {
+        key: "aldersstruktur", accentColor: "#00664D", eyebrow: "Demografi",
+        title: "Åldersstruktur",
+        bigNumber: `<div class="big-number-row"><div><div class="big-number">${fmtPctSv(pct019)}\u00a0%</div><span class="big-number-label">0\u201319 år</span></div><div class="big-number-sep"></div><div><div class="big-number">${fmtPctSv(pct2064)}\u00a0%</div><span class="big-number-label">20\u201364 år</span></div><div class="big-number-sep"></div><div><div class="big-number">${fmtPctSv(pct65)}\u00a0%</div><span class="big-number-label">65+ år</span></div></div>`,
+        bigCtx: `andel av befolkningen ${alderAr}`,
+        narrative: alderNarr,
+        transition: "Hur ser försörjningskvoten ut jämfört med andra?",
+        render: (el) => renderAldersgrupper(el, kod, ctx)
+      };
+    })(),
+    // Kap 9: Demografisk försörjningskvot
+    (() => {
+      // Beräkna försörjningskvot för senaste året
+      const alderSeries = (ctx.befData || [])
+        .filter(d => d.kod === kod && d.bef_0_19 != null && d.bef_20_64 > 0)
+        .sort((a, b) => a.ar - b.ar);
+      const senAlder = alderSeries.length ? alderSeries[alderSeries.length - 1] : null;
+      const fkAr = senAlder ? senAlder.ar : senAr;
+
+      const kvotTotal = senAlder
+        ? Math.round((senAlder.bef_0_19 + senAlder.bef_65_plus) / senAlder.bef_20_64 * 1000) / 10
+        : 0;
+      const kvotYngre = senAlder
+        ? Math.round(senAlder.bef_0_19 / senAlder.bef_20_64 * 1000) / 10
+        : 0;
+      const kvotAldre = senAlder
+        ? Math.round(senAlder.bef_65_plus / senAlder.bef_20_64 * 1000) / 10
+        : 0;
+
+      // Ranking bland peers
+      const fkPeers = isLan
+        ? ctx.regMeta.filter(r => r.typ === "lan")
+        : ctx.regMeta.filter(r => r.typ === "kommun");
+      const fkRankData = fkPeers.map(peer => {
+        const peerAlder = (ctx.befData || [])
+          .filter(d => d.kod === peer.kod && d.ar === fkAr && d.bef_0_19 != null && d.bef_20_64 > 0);
+        if (!peerAlder.length) return null;
+        const d = peerAlder[0];
+        return { kod: peer.kod, kvot: (d.bef_0_19 + d.bef_65_plus) / d.bef_20_64 * 100 };
+      }).filter(Boolean);
+      fkRankData.sort((a, b) => b.kvot - a.kvot);
+      const fkRank = fkRankData.findIndex(d => d.kod === kod) + 1;
+      const fkTotal = fkRankData.length;
+
+      const fmtKvot = n => n.toFixed(1).replace(".", ",");
+
+      let fkNarr;
+      if (isLan) {
+        fkNarr = `<p>Den demografiska försörjningskvoten visar hur många i icke arbetsför ålder (0\u201319 och 65+) det går på varje hundra i arbetsför ålder (20\u201364). I ${k} ligger kvoten på ${fmtKvot(kvotTotal)}, vilket innebär att det går ungefär ${Math.round(kvotTotal)} unga och äldre per 100 personer i arbetsför ålder.</p>`;
+        fkNarr += `<p>Kvoten speglar det demografiska tryck som välfärdssystemen står inför. En hög kvot innebär att färre ska försörja fler. Grafen jämför ${k} med övriga län \u2014 använd knapparna för att se hur bidraget från yngre respektive äldre skiljer sig åt.</p>`;
+      } else {
+        fkNarr = `<p>Försörjningskvoten mäter hur många i icke arbetsför ålder det går på varje hundra i arbetsför ålder. I ${k} ligger kvoten på ${fmtKvot(kvotTotal)}, vilket innebär att ${Math.round(kvotTotal)} unga och äldre ska försörjas per 100 i åldern 20\u201364.`;
+        if (fkRank && fkTotal) {
+          fkNarr += ` Bland ${isLan ? "län" : peerTyp} hamnar ${k} på plats ${fkRank} av ${fkTotal}.`;
+        }
+        fkNarr += `</p>`;
+        fkNarr += `<p>Kvoten säger inte allt \u2014 sysselsättningsgraden och produktiviteten spelar också in \u2014 men den ger en fingervisning om den demografiska utmaningen. Använd knapparna för att se bidraget från yngre respektive äldre.</p>`;
+      }
+
+      return {
+        key: "forsorjningskvot", accentColor: "#00664D", eyebrow: "Demografi",
+        title: "Demografisk försörjningskvot",
+        bigNumber: `<div class="big-number-row"><div><div class="big-number">${fmtKvot(kvotTotal)}</div><span class="big-number-label">försörjningskvot</span></div><div class="big-number-sep"></div><div><div class="big-number">${fkRank ? fkRank + " av " + fkTotal : "\u2014"}</div><span class="big-number-label">ranking ${fkAr}</span></div></div>`,
+        bigCtx: `försörjningskvot ${fkAr}`,
+        narrative: fkNarr,
+        transition: null,
+        render: (el) => renderForsorjningskvot(el, kod, ctx)
+      };
+    })()
+  ];
+}
